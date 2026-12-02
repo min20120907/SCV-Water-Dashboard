@@ -1,8 +1,8 @@
-gradle-wrapper.jar
+# Gradle / local build state — these are machine-specific.
+# NOTE: gradlew/gradlew.bat/gradle-wrapper.jar are intentionally NOT ignored:
+# CI (and any fresh clone) needs the full Gradle wrapper.
 /.gradle
 /captures/
-/gradlew
-/gradlew.bat
 /local.properties
 GeneratedPluginRegistrant.java
 .cxx/

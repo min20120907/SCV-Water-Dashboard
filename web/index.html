@@ -31,22 +31,6 @@
 
   <title>SCV Water</title>
   <link rel="manifest" href="manifest.json">
-
-  <!--
-    Serve CanvasKit from this origin instead of gstatic.com.
-
-    Without this, the app renders a blank white page on any machine whose DNS
-    resolves gstatic.com to an IPv6 address the browser cannot reach: the
-    engine bootstrap hangs, main() is never called, and no error is logged.
-    The files in web/canvaskit/ match the engine revision this app builds with
-    (Flutter 3.38.9, engine 587c18f873).
-  -->
-  <script>
-    window.flutterConfiguration = {
-      canvasKitBaseUrl: "canvaskit/",
-    };
-    window._flutter = window._flutter || {};
-  </script>
 </head>
 <body>
   <script src="flutter_bootstrap.js" async></script>

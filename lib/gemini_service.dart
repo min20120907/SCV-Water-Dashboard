@@ -4,10 +4,10 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 /// SCV Water AI 助理與感測器分析服務。
-/// 改接本機 FastMTP (:8088 Qwen3.8-27B Uncensored MTP)，免除外部配額與連線限制。
+/// 改接本機 llama-swap (:8090 inkling-2-mini)，免除外部配額與連線限制。
 class GeminiService {
-  static const String _endpoint = 'http://127.0.0.1:8088/v1/chat/completions';
-  static const String _model = 'qwen3.8-27b-fastmtp';
+  static const String _endpoint = 'http://127.0.0.1:8090/v1/chat/completions';
+  static const String _model = 'inkling-2-mini';
 
   static const String _knowledgeBase = '''
 你是一個專業的「家庭節水顧問 App 助手」。
@@ -47,12 +47,13 @@ class GeminiService {
           {'role': 'user', 'content': userPrompt},
         ],
         'temperature': temperature,
-        'max_tokens': maxTokens,
+        // inkling 是推理模型：預算需容納思考 + 最終答案
+        'max_tokens': maxTokens + 2048,
       }),
     );
 
     if (response.statusCode != 200) {
-      throw Exception('LLM :8088 error: ${response.statusCode} ${response.body}');
+      throw Exception('LLM :8090 error: ${response.statusCode} ${response.body}');
     }
 
     final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
