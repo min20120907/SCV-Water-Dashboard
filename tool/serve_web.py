@@ -17,9 +17,18 @@ than from gstatic.com.
 from __future__ import annotations
 
 import argparse
+import http.client
 import os
+import urllib.parse
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+# The Flutter app calls the LLM on a same-origin relative path (/v1/...).
+# Locally there is no Cloudflare tunnel, so this server proxies that prefix to
+# llama-swap; in production the tunnel ingress rule does the same job.
+LLM_TARGET = os.environ.get("SCV_LLM_TARGET", "http://127.0.0.1:8090")
+LLM_PATH_PREFIX = "/v1/"
+LLM_TIMEOUT_S = 300.0
 
 
 class FlutterHandler(SimpleHTTPRequestHandler):
@@ -31,6 +40,59 @@ class FlutterHandler(SimpleHTTPRequestHandler):
         ".json": "application/json",
         ".symbols": "text/plain",
     }
+
+    def _is_llm(self) -> bool:
+        return self.path.startswith(LLM_PATH_PREFIX)
+
+    def _proxy_llm(self) -> None:
+        parsed = urllib.parse.urlsplit(LLM_TARGET)
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        skip = {"host", "connection", "accept-encoding", "content-length"}
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in skip}
+        try:
+            conn = http.client.HTTPConnection(
+                parsed.hostname, parsed.port or 80, timeout=LLM_TIMEOUT_S
+            )
+            conn.request(self.command, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            data = resp.read()
+        except Exception as exc:  # upstream down / timeout
+            msg = f'{{"error": "llm proxy failed: {exc}"}}'.encode()
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(msg)))
+            self.end_headers()
+            self.wfile.write(msg)
+            return
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        self.send_response(resp.status)
+        for key, value in resp.getheaders():
+            if key.lower() in ("transfer-encoding", "connection", "content-length", "content-encoding"):
+                continue
+            self.send_header(key, value)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):  # noqa: N802
+        if self._is_llm():
+            return self._proxy_llm()
+        return super().do_GET()
+
+    def do_POST(self):  # noqa: N802
+        if self._is_llm():
+            return self._proxy_llm()
+        return self.send_error(405)
+
+    def do_OPTIONS(self):  # noqa: N802
+        if self._is_llm():
+            return self._proxy_llm()
+        return self.send_error(405)
 
     def end_headers(self):
         # Required for SharedArrayBuffer / skwasm.
