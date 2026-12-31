@@ -30,6 +30,11 @@ LLM_TARGET = os.environ.get("SCV_LLM_TARGET", "http://127.0.0.1:8090")
 LLM_PATH_PREFIX = "/v1/"
 LLM_TIMEOUT_S = 300.0
 
+# The Prophet forecast page likewise calls a same-origin path (/predict).
+PROPHET_TARGET = os.environ.get("SCV_PROPHET_TARGET", "http://127.0.0.1:8766")
+PROPHET_PATH_PREFIX = "/predict"
+PROPHET_TIMEOUT_S = 120.0
+
 
 class FlutterHandler(SimpleHTTPRequestHandler):
     extensions_map = {
@@ -44,21 +49,35 @@ class FlutterHandler(SimpleHTTPRequestHandler):
     def _is_llm(self) -> bool:
         return self.path.startswith(LLM_PATH_PREFIX)
 
-    def _proxy_llm(self) -> None:
-        parsed = urllib.parse.urlsplit(LLM_TARGET)
+    def _is_prophet(self) -> bool:
+        path = self.path.split("?", 1)[0]
+        return path == PROPHET_PATH_PREFIX or path.startswith(
+            PROPHET_PATH_PREFIX + "/"
+        )
+
+    def _proxy_route(self):
+        """Map the request path to (upstream target, timeout) or None."""
+        if self._is_llm():
+            return LLM_TARGET, LLM_TIMEOUT_S
+        if self._is_prophet():
+            return PROPHET_TARGET, PROPHET_TIMEOUT_S
+        return None
+
+    def _proxy(self, target: str, timeout_s: float) -> None:
+        parsed = urllib.parse.urlsplit(target)
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
         skip = {"host", "connection", "accept-encoding", "content-length"}
         headers = {k: v for k, v in self.headers.items() if k.lower() not in skip}
         try:
             conn = http.client.HTTPConnection(
-                parsed.hostname, parsed.port or 80, timeout=LLM_TIMEOUT_S
+                parsed.hostname or "127.0.0.1", parsed.port or 80, timeout=timeout_s
             )
             conn.request(self.command, self.path, body=body, headers=headers)
             resp = conn.getresponse()
             data = resp.read()
         except Exception as exc:  # upstream down / timeout
-            msg = f'{{"error": "llm proxy failed: {exc}"}}'.encode()
+            msg = f'{{"error": "proxy failed: {exc}"}}'.encode()
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
@@ -80,18 +99,21 @@ class FlutterHandler(SimpleHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):  # noqa: N802
-        if self._is_llm():
-            return self._proxy_llm()
+        route = self._proxy_route()
+        if route:
+            return self._proxy(*route)
         return super().do_GET()
 
     def do_POST(self):  # noqa: N802
-        if self._is_llm():
-            return self._proxy_llm()
+        route = self._proxy_route()
+        if route:
+            return self._proxy(*route)
         return self.send_error(405)
 
     def do_OPTIONS(self):  # noqa: N802
-        if self._is_llm():
-            return self._proxy_llm()
+        route = self._proxy_route()
+        if route:
+            return self._proxy(*route)
         return self.send_error(405)
 
     def end_headers(self):

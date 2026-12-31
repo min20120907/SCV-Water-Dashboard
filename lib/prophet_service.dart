@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:http/http.dart' as http;
 
 /// Client for the Prophet prediction service.
@@ -6,18 +7,23 @@ import 'package:http/http.dart' as http;
 ///
 /// Backend URL can be overridden at build time (no trailing '/'):
 ///   flutter build web --dart-define=SCV_PROPHET_BASE_URL=https://prophet.example.com
-/// Defaults to the local-dev service at http://localhost:8766. On a public
-/// website "localhost" is the visitor's own machine, so production builds
-/// must set the define (or front the service with a same-origin proxy).
+/// Without the override the web build calls the page's own origin, so a
+/// same-origin proxy for /predict works everywhere: locally serve_web.py
+/// proxies it to the service, and in production the cloudflared ingress
+/// rule does the same job. Non-web builds keep the local-dev default.
 class ProphetService {
   final String baseUrl;
 
-  ProphetService({String? baseUrl})
-      : baseUrl = baseUrl ??
-            const String.fromEnvironment(
-              'SCV_PROPHET_BASE_URL',
-              defaultValue: 'http://localhost:8766',
-            );
+  ProphetService({String? baseUrl}) : baseUrl = baseUrl ?? _defaultBaseUrl();
+
+  static const String _baseOverride =
+      String.fromEnvironment('SCV_PROPHET_BASE_URL');
+
+  static String _defaultBaseUrl() {
+    if (_baseOverride.isNotEmpty) return _baseOverride;
+    if (kIsWeb) return Uri.base.origin;
+    return 'http://localhost:8766';
+  }
 
   /// Fetch historical readings from Firestore and get Prophet forecast.
   /// 
