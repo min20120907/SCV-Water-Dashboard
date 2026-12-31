@@ -64,13 +64,19 @@ class _AddSitePageState extends State<AddSitePage> {
       _showMessage('請先填寫場域名稱，再產生敘述');
       return;
     }
+    final prompt = _promptController.text.trim();
+    if (prompt.isEmpty) {
+      // Not an error: the prompt is optional. Say it out loud instead of
+      // silently generating from the name alone.
+      _showMessage('未填寫 AI 提示，將僅以場域名稱「$name」生成敘述');
+    }
 
     setState(() => _generating = true);
     try {
       final text = await _gemini
           .generateSiteDescription(
             siteName: name,
-            prompt: _promptController.text.trim(),
+            prompt: prompt,
           )
           .timeout(const Duration(seconds: 90));
       if (!mounted) return;
