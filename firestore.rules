@@ -1,0 +1,63 @@
+rules_version = '2';
+
+// ============================================================================
+// ⚠️  MUST REVIEW BEFORE DEPLOYING — this file is a conservative DRAFT and
+//     has NOT been deployed. Deploying it as-is WILL BREAK the current app:
+//     the Flutter client has no Firebase Auth sign-in yet, and these rules
+//     require an authenticated user. Before `firebase deploy --only
+//     firestore:rules`, either (a) add Firebase Auth to the app and to any
+//     device/emulator writers, or (b) consciously relax the `signedIn()`
+//     checks below, understanding that anyone with the (public) Firebase
+//     config could then read/write these collections.
+//     Writers using the Firebase Admin SDK (service account) bypass rules.
+// ============================================================================
+//
+// Data model inferred from the client code:
+//   sensors/{sensorId}                      device registry + schema
+//   sites/{siteId}                          sites
+//   readings/{deviceId}/stream/{readingId}  time-series readings
+//     (also queried via collectionGroup('stream') — see the wildcard match)
+//   deploy_queue/{id}                       legacy, no longer written by the
+//                                           client (deploy_queue.dart removed)
+//
+// Everything not matched below is denied by default.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    match /sensors/{sensorId} {
+      allow read, write: if signedIn();
+    }
+
+    match /sites/{siteId} {
+      allow read, write: if signedIn();
+    }
+
+    match /readings/{deviceId} {
+      allow read: if signedIn();
+
+      match /stream/{readingId} {
+        allow read, write: if signedIn();
+      }
+    }
+
+    // collectionGroup('stream') queries across all devices.
+    match /{path=**}/stream/{readingId} {
+      allow read: if signedIn();
+    }
+
+    // Legacy deploy queue: deny until/unless a trusted backend owns it.
+    match /deploy_queue/{docId} {
+      allow read, write: if false;
+    }
+
+    // Deny by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

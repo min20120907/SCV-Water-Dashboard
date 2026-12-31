@@ -3,11 +3,57 @@ import 'package:http/http.dart' as http;
 
 /// Client for the SSH remote deployment service.
 /// Deploys sensor drivers to Raspberry Pi via SSH.
+///
+/// Configuration is supplied at build time via --dart-define (no trailing
+/// '/' on the URL):
+///   flutter build web \
+///     --dart-define=SCV_DEPLOY_BASE_URL=https://deploy.example.com \
+///     --dart-define=SCV_DEPLOY_API_KEY=<key>
+/// The base URL defaults to the local-dev service http://localhost:8767
+/// (on a public website "localhost" is the visitor's own machine, so
+/// production builds must set SCV_DEPLOY_BASE_URL).
+///
+/// The API key has NO default and is no longer embedded in source. Builds
+/// without SCV_DEPLOY_API_KEY will fail deploy/scan/diagram/research/
+/// inspect calls with a clear StateError instead of silently sending a
+/// baked-in credential. NOTE: a dart-define key is still extractable from
+/// a shipped web/mobile build; the durable fix is a server-side proxy that
+/// holds the key and authenticates users (see issue #2).
 class DeployService {
   final String baseUrl;
-  static const _apiKey = 'scv-water-2026-secure-key';
 
-  DeployService({this.baseUrl = 'http://localhost:8767'});
+  static const String _apiKey = String.fromEnvironment('SCV_DEPLOY_API_KEY');
+
+  DeployService({String? baseUrl})
+      : baseUrl = baseUrl ??
+            const String.fromEnvironment(
+              'SCV_DEPLOY_BASE_URL',
+              defaultValue: 'http://localhost:8767',
+            );
+
+  /// Throws a clear error when no key was compiled in, rather than sending
+  /// an unauthenticated request that fails opaquely on the server.
+  void _requireApiKey() {
+    if (_apiKey.isEmpty) {
+      throw StateError(
+        'SCV_DEPLOY_API_KEY is not set. Rebuild with '
+        '--dart-define=SCV_DEPLOY_API_KEY=<key> to use deploy features.',
+      );
+    }
+  }
+
+  Map<String, String> _headers({bool json = true}) => {
+        if (json) 'Content-Type': 'application/json',
+        if (_apiKey.isNotEmpty) 'X-API-Key': _apiKey,
+      };
+
+  static Map<String, dynamic> _decodeMap(String body, String what) {
+    final decoded = jsonDecode(body);
+    if (decoded is! Map) {
+      throw FormatException('$what response is not a JSON object');
+    }
+    return decoded.cast<String, dynamic>();
+  }
 
   /// Deploy a sensor driver to a Raspberry Pi via SSH.
   Future<DeployResult> deploy({
@@ -21,9 +67,10 @@ class DeployService {
     required String piSshKey,
     required Map<String, dynamic> firebaseConfig,
   }) async {
+    _requireApiKey();
     final response = await http.post(
       Uri.parse('$baseUrl/deploy'),
-      headers: {'Content-Type': 'application/json', 'X-API-Key': _apiKey},
+      headers: _headers(),
       body: jsonEncode({
         'device_id': deviceId,
         'sensor_description': sensorDescription,
@@ -35,14 +82,14 @@ class DeployService {
         'pi_ssh_key': piSshKey,
         'firebase_config': firebaseConfig,
       }),
-    );
+      // SSH deployment to a Pi can take minutes.
+    ).timeout(const Duration(minutes: 5));
 
     if (response.statusCode != 200) {
       throw Exception('Deploy failed: ${response.statusCode} ${response.body}');
     }
 
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    return DeployResult.fromJson(data);
+    return DeployResult.fromJson(_decodeMap(response.body, 'Deploy'));
   }
 
   /// Undeploy / unbind a sensor driver from a Raspberry Pi via SSH.
@@ -53,9 +100,10 @@ class DeployService {
     String piUser = 'pi',
     String piSshKey = '',
   }) async {
+    _requireApiKey();
     final response = await http.post(
       Uri.parse('$baseUrl/undeploy'),
-      headers: {'Content-Type': 'application/json', 'X-API-Key': _apiKey},
+      headers: _headers(),
       body: jsonEncode({
         'device_id': deviceId,
         'pi_host': piHost,
@@ -63,28 +111,38 @@ class DeployService {
         'pi_user': piUser,
         'pi_ssh_key': piSshKey,
       }),
-    );
+    ).timeout(const Duration(seconds: 60));
     if (response.statusCode != 200) return false;
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    return data['success'] == true;
+    try {
+      return _decodeMap(response.body, 'Undeploy')['success'] == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   /// Scan local network for Raspberry Pi devices.
   Future<List<DiscoveredDevice>> scan() async {
-    final response = await http.get(Uri.parse('$baseUrl/scan'), headers: {'X-API-Key': _apiKey});
+    _requireApiKey();
+    final response = await http
+        .get(Uri.parse('$baseUrl/scan'), headers: _headers(json: false))
+        .timeout(const Duration(seconds: 30));
     if (response.statusCode != 200) {
       throw Exception('Scan failed: ${response.statusCode}');
     }
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    return (data['devices'] as List)
-        .map((e) => DiscoveredDevice.fromJson(e as Map<String, dynamic>))
+    final devices = _decodeMap(response.body, 'Scan')['devices'];
+    if (devices is! List) return const [];
+    return devices
+        .whereType<Map>()
+        .map((e) => DiscoveredDevice.fromJson(e.cast<String, dynamic>()))
         .toList();
   }
 
   /// Health check
   Future<bool> isHealthy() async {
     try {
-      final response = await http.get(Uri.parse('$baseUrl/health'));
+      final response = await http
+          .get(Uri.parse('$baseUrl/health'))
+          .timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -102,16 +160,18 @@ class DeployService {
     required List<Map<String, dynamic>> sensors,
     bool useLlm = true,
   }) async {
+    _requireApiKey();
     final response = await http.post(
       Uri.parse('$baseUrl/hardware/diagram'),
-      headers: {'Content-Type': 'application/json', 'X-API-Key': _apiKey},
+      headers: _headers(),
       body: jsonEncode({
         'site_id': siteId,
         'site_name': siteName,
         'sensors': sensors,
         'use_llm': useLlm,
       }),
-    );
+      // Fritzing render + LLM layout can be slow.
+    ).timeout(const Duration(minutes: 2));
 
     if (response.statusCode != 200) {
       String detail = response.body;
@@ -124,9 +184,7 @@ class DeployService {
       throw Exception('硬體安裝圖生成失敗：$detail');
     }
 
-    return HardwareDiagram.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return HardwareDiagram.fromJson(_decodeMap(response.body, 'Hardware diagram'));
   }
 
   /// RESEARCH phase: datasheet web research -> LLM driver codegen -> on-Pi
@@ -138,13 +196,11 @@ class DeployService {
     required String siteId,
     bool forceResearch = false,
   }) async {
+    _requireApiKey();
     final response = await http
         .post(
           Uri.parse('$baseUrl/pipeline/research'),
-          headers: {
-            'Content-Type': 'application/json',
-            'X-API-Key': _apiKey,
-          },
+          headers: _headers(),
           body: jsonEncode({
             'model': model,
             'site_id': siteId,
@@ -155,9 +211,7 @@ class DeployService {
     if (response.statusCode != 200) {
       throw Exception('Research failed: ${response.statusCode} ${response.body}');
     }
-    return ResearchResult.fromJson(
-      jsonDecode(response.body) as Map<String, dynamic>,
-    );
+    return ResearchResult.fromJson(_decodeMap(response.body, 'Research'));
   }
 
   /// Inspect currently running sensors, USB devices, I2C, and GPIO status on Pi.
@@ -171,13 +225,11 @@ class DeployService {
     if (port != null) body['pi_port'] = port;
     if (user != null) body['pi_user'] = user;
 
+    _requireApiKey();
     final response = await http
         .post(
           Uri.parse('$baseUrl/hardware/inspect'),
-          headers: {
-            'Content-Type': 'application/json',
-            'X-API-Key': _apiKey,
-          },
+          headers: _headers(),
           body: jsonEncode(body),
         )
         .timeout(const Duration(seconds: 20));
@@ -212,11 +264,13 @@ class HardwareInspectResult {
 
   factory HardwareInspectResult.fromJson(Map raw) {
     final json = Map<String, dynamic>.from(raw);
-    final sensorsList = (json['sensors'] as List? ?? [])
+    final rawSensors = json['sensors'];
+    final sensorsList = (rawSensors is List ? rawSensors : const [])
         .map((s) => s is Map ? "${s['name']} (PID: ${s['pid']})" : s.toString())
         .toList();
+    final rawUsb = json['usb'];
     final usbList =
-        (json['usb'] as List? ?? []).map((e) => e.toString()).toList();
+        (rawUsb is List ? rawUsb : const []).map((e) => e.toString()).toList();
     final i2cMap = json['i2c'] is Map ? (json['i2c'] as Map) : {};
     final List<String> i2cList = [];
     i2cMap.forEach((k, v) {
@@ -224,8 +278,9 @@ class HardwareInspectResult {
         i2cList.add('$k: ${v.join(', ')}');
       }
     });
+    final rawGpio = json['gpio'];
     final gpioList =
-        (json['gpio'] as List? ?? []).map((e) => e.toString()).toList();
+        (rawGpio is List ? rawGpio : const []).map((e) => e.toString()).toList();
 
     return HardwareInspectResult(
       success: json['success'] == true,
@@ -269,13 +324,11 @@ class ResearchResult {
       deviceId: json['device_id']?.toString() ?? '',
       mode: json['mode']?.toString() ?? '',
       protocol: json['protocol']?.toString() ?? '',
-      fieldKeys: (json['fields'] as List? ?? [])
-          .map((e) => (e as Map)['key']?.toString() ?? '')
-          .toList(),
-      sources: (json['sources'] as List? ?? [])
-          .map((e) => (e as Map)['title']?.toString() ??
-              (e['url'] as String?) ?? '')
-          .toList(),
+      fieldKeys: _stringList(json['fields'], (e) =>
+          e is Map ? (e['key']?.toString() ?? '') : e.toString()),
+      sources: _stringList(json['sources'], (e) => e is Map
+          ? (e['title']?.toString() ?? e['url']?.toString() ?? '')
+          : e.toString()),
       message: json['message']?.toString() ?? '',
       logsTail: json['logs_tail']?.toString() ?? '',
     );
@@ -325,18 +378,29 @@ class HardwareDiagram {
   });
 
   factory HardwareDiagram.fromJson(Map<String, dynamic> json) {
-    final ir = (json['ir'] as Map?)?.cast<String, dynamic>() ?? {};
-    final warns = (ir['warnings_from_code'] as List?)
-            ?.map((e) => e.toString())
-            .toList() ??
-        const <String>[];
+    final rawIr = json['ir'];
+    final ir = rawIr is Map ? rawIr.cast<String, dynamic>() : const <String, dynamic>{};
+    final warns = _stringList(ir['warnings_from_code'], (e) => e.toString());
+    final rawPng = json['png_base64'];
+    List<int> pngBytes = const [];
+    if (rawPng is String && rawPng.isNotEmpty) {
+      try {
+        pngBytes = base64Decode(rawPng);
+      } catch (_) {
+        pngBytes = const []; // invalid base64: show empty image, don't crash
+      }
+    }
+    final rawWiring = json['wiring_table'];
     return HardwareDiagram(
-      pngBytes: base64Decode(json['png_base64'] as String),
+      pngBytes: pngBytes,
       svg: json['svg']?.toString() ?? '',
       fzzPath: json['fzz']?.toString() ?? '',
-      wiringTable: (json['wiring_table'] as List? ?? [])
-          .map((e) => WiringRow.fromJson((e as Map).cast<String, dynamic>()))
-          .toList(),
+      wiringTable: rawWiring is List
+          ? rawWiring
+              .whereType<Map>()
+              .map((e) => WiringRow.fromJson(e.cast<String, dynamic>()))
+              .toList()
+          : const [],
       warnings: warns,
       runId: json['run_id']?.toString() ?? '',
     );
@@ -359,12 +423,15 @@ class DiscoveredDevice {
   });
 
   factory DiscoveredDevice.fromJson(Map<String, dynamic> json) {
+    final rawPort = json['port'];
     return DiscoveredDevice(
-      ip: json['ip'] as String,
-      port: json['port'] as int,
-      name: json['name'] as String,
-      method: json['method'] as String,
-      mac: json['mac'] as String?,
+      ip: json['ip']?.toString() ?? '',
+      port: rawPort is num
+          ? rawPort.toInt()
+          : (rawPort is String ? int.tryParse(rawPort) ?? 0 : 0),
+      name: json['name']?.toString() ?? '',
+      method: json['method']?.toString() ?? '',
+      mac: json['mac']?.toString(),
     );
   }
 }
@@ -386,11 +453,17 @@ class DeployResult {
 
   factory DeployResult.fromJson(Map<String, dynamic> json) {
     return DeployResult(
-      success: json['success'] as bool,
-      deviceId: json['device_id'] as String,
-      message: json['message'] as String,
-      logs: (json['logs'] as List).map((e) => e.toString()).toList(),
-      deployedAt: json['deployed_at'] as String,
+      success: json['success'] == true,
+      deviceId: json['device_id']?.toString() ?? '',
+      message: json['message']?.toString() ?? '',
+      logs: _stringList(json['logs'], (e) => e.toString()),
+      deployedAt: json['deployed_at']?.toString() ?? '',
     );
   }
+}
+
+/// Maps a JSON list to strings; non-list values yield an empty list.
+List<String> _stringList(Object? value, String Function(Object?) convert) {
+  if (value is! List) return const [];
+  return value.map(convert).toList();
 }
