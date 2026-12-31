@@ -1,0 +1,15 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "stream",
+      "queryScope": "COLLECTION_GROUP",
+      "fields": [
+        {
+          "fieldPath": "timestamp",
+          "order": "DESCENDING"
+        }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}

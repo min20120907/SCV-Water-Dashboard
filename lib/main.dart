@@ -1139,6 +1139,7 @@ class _DashboardChartFromFirestoreState
     super.initState();
     _subscription = FirebaseFirestore.instance
         .collectionGroup('stream')
+        .orderBy('timestamp', descending: true)
         .limit(240)
         .snapshots()
         .listen(
@@ -1757,6 +1758,7 @@ class _OptimizePageState extends State<OptimizePage> {
       // 獲取最近的數據作為上下文
       final snap = await FirebaseFirestore.instance
           .collectionGroup('stream')
+          .orderBy('timestamp', descending: true)
           .limit(20)
           .get();
 
@@ -2323,6 +2325,7 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
         return StreamBuilder<QuerySnapshot>(
           stream: FirebaseFirestore.instance
               .collectionGroup('stream')
+              .orderBy('timestamp', descending: true)
               .limit(1200)
               .snapshots(),
           builder: (context, readingSnap) {
@@ -2555,6 +2558,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
             .collection('readings')
             .doc(deviceId)
             .collection('stream')
+            .orderBy('timestamp', descending: true)
             .limit(10) // 增加讀取筆數
             .get();
 
@@ -2563,12 +2567,12 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
           continue;
         }
 
-        // 手動排序以確保穩定性
+        // 手動排序以確保穩定性（新資料在前）
         final sortedDocs = [...query.docs];
         sortedDocs.sort((a, b) {
           final aa = a.data()['timestamp'];
           final bb = b.data()['timestamp'];
-          return _toEpochMillis(aa).compareTo(_toEpochMillis(bb));
+          return _toEpochMillis(bb).compareTo(_toEpochMillis(aa));
         });
 
         for (final doc in sortedDocs.take(5)) {
@@ -3145,6 +3149,7 @@ class _DeviceLatestView extends StatelessWidget {
           .collection('readings')
           .doc(deviceId)
           .collection('stream')
+          .orderBy('timestamp', descending: true)
           .limit(1)
           .snapshots(),
       builder: (context, snapshot) {
@@ -3426,6 +3431,7 @@ class _SiteManagementTabState extends State<SiteManagementTab> {
             return StreamBuilder<QuerySnapshot>(
               stream: FirebaseFirestore.instance
                   .collectionGroup('stream')
+                  .orderBy('timestamp', descending: true)
                   .limit(1200)
                   .snapshots(),
               builder: (context, readingSnap) {
@@ -4150,6 +4156,7 @@ class SiteDetailPage extends StatelessWidget {
           return StreamBuilder<QuerySnapshot>(
             stream: FirebaseFirestore.instance
                 .collectionGroup('stream')
+                .orderBy('timestamp', descending: true)
                 .limit(1200)
                 .snapshots(),
             builder: (context, readingSnap) {
@@ -4328,6 +4335,7 @@ class SiteDeviceMiniCard extends StatelessWidget {
               .collection('readings')
               .doc(deviceId)
               .collection('stream')
+              .orderBy('timestamp', descending: true)
               .limit(120)
               .snapshots(),
           builder: (context, snapshot) {
