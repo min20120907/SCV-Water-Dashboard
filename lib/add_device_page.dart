@@ -51,7 +51,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
       "fields": [
         {
           "key": "kitchen_flow",
-          "label": "Kitchen Flow",
+          "label": "廚房流量",
           "unit": "mL/s",
           "data_type": "double",
           "min_threshold": null,
@@ -59,7 +59,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
         },
         {
           "key": "shower_flow",
-          "label": "Shower Flow",
+          "label": "淋浴流量",
           "unit": "mL/s",
           "data_type": "double",
           "min_threshold": null,
@@ -67,7 +67,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
         },
         {
           "key": "bathtub_flow",
-          "label": "Bathtub Flow",
+          "label": "浴缸流量",
           "unit": "mL/s",
           "data_type": "double",
           "min_threshold": null,
@@ -75,7 +75,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
         },
         {
           "key": "toilet_flow",
-          "label": "Toilet Flow",
+          "label": "馬桶流量",
           "unit": "mL/s",
           "data_type": "double",
           "min_threshold": null,
@@ -190,7 +190,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
         _applySchema(nextSchema);
       });
       if (useFallback) {
-        _showMessage('AI 配額受限，已自動套用 Emulator 本地範本。');
+        _showMessage('AI 配額受限，已自動套用模擬器本地範本。');
         return;
       }
       // Require explicit confirmation for schemas that look invented or
@@ -276,7 +276,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
   Future<void> _save() async {
     var id = _idController.text.trim();
     if (_parsedSchema == null) {
-      _showMessage('請先完成 AI 解析，取得裝置 schema');
+      _showMessage('請先完成 AI 解析，取得裝置欄位結構');
       return;
     }
     if (id.isEmpty) {
@@ -577,7 +577,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
 
   Future<void> _deployToPi() async {
     if (_parsedSchema == null) {
-      _showMessage('請先完成 AI 解析，取得裝置 schema');
+      _showMessage('請先完成 AI 解析，取得裝置欄位結構');
       return;
     }
     final deviceId = _idController.text.trim();
@@ -702,7 +702,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
         builder: (context) => AlertDialog(
           title: Text(
             result.verified
-                ? '研究完成：驅動已通过 Pi 自測'
+                ? '研究完成：驅動已通過 Pi 自測'
                 : '研究完成：${result.mode} 模式',
           ),
           content: SingleChildScrollView(
@@ -714,7 +714,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                 if (result.fieldKeys.isNotEmpty) ...[
                   const SizedBox(height: 8),
                   Text(
-                    'Fields: ${result.fieldKeys.join(', ')}',
+                    '欄位：${result.fieldKeys.join(', ')}',
                     style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                   ),
                 ],
@@ -756,9 +756,9 @@ class _AddDevicePageState extends State<AddDevicePage> {
 
   void _loadEmulatorTemplate() {
     _manualController.text =
-        "SCV Water Emulator V1. Includes Kitchen Sink, Shower, Bathtub, and Toilet sensors. Units in mL/s.";
-    _placeController.text = "Demo Room";
-    _purposeController.text = "Simulation";
+        "SCV Emulator V1：包含廚房水槽、淋浴、浴缸與馬桶感測器，單位為 mL/s。";
+    _placeController.text = "示範房間";
+    _purposeController.text = "模擬測試";
     _protocol = 'emulator';
     _topicController.text = 'readings/stream';
   }
@@ -779,7 +779,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text("新增裝置 (AI Onboarding)")),
+      appBar: AppBar(title: const Text("新增裝置（AI 引導）")),
       body: SingleChildScrollView(
         padding: const EdgeInsets.all(16),
         child: Column(
@@ -958,7 +958,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                       items: const [
                         DropdownMenuItem(
                           value: 'emulator',
-                          child: Text('Emulator'),
+                          child: Text('模擬器'),
                         ),
                         DropdownMenuItem(value: 'ip', child: Text('IP/HTTP')),
                         DropdownMenuItem(value: 'mqtt', child: Text('MQTT')),
@@ -985,7 +985,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                       TextField(
                         controller: _endpointController,
                         decoration: const InputDecoration(
-                          labelText: 'Endpoint / Broker',
+                          labelText: '端點 / Broker',
                           border: OutlineInputBorder(),
                         ),
                       ),
@@ -995,7 +995,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                       TextField(
                         controller: _topicController,
                         decoration: const InputDecoration(
-                          labelText: 'Topic',
+                          labelText: '主題（Topic）',
                           border: OutlineInputBorder(),
                         ),
                       ),
@@ -1003,7 +1003,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                       TextField(
                         controller: _bleServiceController,
                         decoration: const InputDecoration(
-                          labelText: 'BLE Service UUID',
+                          labelText: 'BLE 服務 UUID',
                           border: OutlineInputBorder(),
                         ),
                       ),
@@ -1012,7 +1012,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                       TextField(
                         controller: _zigbeeIeeeController,
                         decoration: const InputDecoration(
-                          labelText: 'Zigbee IEEE Address',
+                          labelText: 'Zigbee IEEE 位址',
                           border: OutlineInputBorder(),
                         ),
                       ),
@@ -1088,7 +1088,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                                 child: CircularProgressIndicator(strokeWidth: 2),
                               )
                             : const Icon(Icons.memory),
-                        label: Text(_isInspectingHardware ? '檢查中...' : '檢查硬體安裝情形 (GPIO / USB / Sensors)'),
+                        label: Text(_isInspectingHardware ? '檢查中...' : '檢查硬體安裝情形（GPIO / USB / 感測器）'),
                       ),
                     ),
                     if (_hardwareResult != null) ...[
@@ -1114,7 +1114,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                               ],
                             ),
                             const Divider(height: 16),
-                            const Text('📟 運行中 Sensors:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                            const Text('📟 運行中感測器：', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
                             const SizedBox(height: 4),
                             if (_hardwareResult!.sensors.isEmpty)
                               const Text('  無運行中感測器行程', style: TextStyle(fontSize: 11, color: Colors.grey))
@@ -1377,7 +1377,7 @@ class _WiringDiagramPainter extends CustomPainter {
     final legendY = size.height - 24;
     _drawLegend(canvas, 20, legendY, 'VCC（依規格）', Colors.red);
     _drawLegend(canvas, 110, legendY, 'GND', Colors.black);
-    _drawLegend(canvas, 160, legendY, 'Signal', Colors.amber.shade700);
+    _drawLegend(canvas, 160, legendY, '訊號', Colors.amber.shade700);
   }
 
   void _drawText(Canvas canvas, String text, Offset offset, TextStyle style) {

@@ -31,6 +31,44 @@
 
   <title>SCV Water</title>
   <link rel="manifest" href="manifest.json">
+
+  <!--
+    Font preloads, to avoid tofu boxes for Han characters on first load.
+
+    Flutter web (CanvasKit) has no built-in CJK font: it paints missing
+    glyphs as tofu, then downloads Noto fallback slices from
+    fonts.gstatic.com on demand and repaints. Two things prevent that here:
+
+    1. A subset Noto Sans TC is bundled as a Flutter font asset (see the
+       fonts section in pubspec.yaml). The engine awaits asset fonts during
+       initialization, before the first frame. Preloading the files here
+       starts their download in parallel with the bootstrap/CanvasKit
+       instead of after main.dart.js runs. The engine fetches them with
+       fetch(), hence as="fetch" (not as="font", which is for CSS fonts).
+       Paths are relative to the base href; Flutter copies assets/ to
+       build/web/assets/, so the asset key assets/fonts/... is served at
+       assets/assets/fonts/...
+
+    2. Roboto (the theme's primary family, not bundled) and any fallback
+       slices for characters outside the subset still come from
+       fonts.gstatic.com. Preconnecting warms DNS/TLS for that origin, and
+       preloading Roboto removes it from the critical path too (the engine
+       also awaits it before the first frame). The Roboto URL is the one
+       hardcoded in the Flutter 3.38.9 engine
+       (canvaskit/fonts.dart: _robotoUrl); if a future SDK changes it, this
+       preload simply goes unused and the preconnect still helps.
+
+    COEP note: this page is served with COEP require-corp + COOP
+    same-origin. fonts.gstatic.com serves Access-Control-Allow-Origin: *
+    and Cross-Origin-Resource-Policy: cross-origin, so these cross-origin
+    font fetches are allowed under cross-origin isolation (verified
+    against the live headers). The bundled subset is same-origin and
+    unaffected either way.
+  -->
+  <link rel="preload" href="assets/assets/fonts/NotoSansTC-Regular.otf.b64" as="fetch" type="text/plain" crossorigin>
+  <link rel="preload" href="assets/assets/fonts/NotoSansTC-Bold.otf.b64" as="fetch" type="text/plain" crossorigin>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="preload" href="https://fonts.gstatic.com/s/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2" as="fetch" type="font/woff2" crossorigin>
 </head>
 <body>
   <script src="flutter_bootstrap.js" async></script>

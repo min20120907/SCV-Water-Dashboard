@@ -251,7 +251,7 @@ class _HardwareDiagramPageState extends State<HardwareDiagramPage> {
                     const Icon(Icons.account_tree, size: 14),
                     const SizedBox(width: 6),
                     Text(
-                      'Fritzing 麵包板示意圖 · run ${d.runId}',
+                      'Fritzing 麵包板示意圖 · 執行編號 ${d.runId}',
                       style: const TextStyle(fontSize: 11),
                     ),
                   ],
