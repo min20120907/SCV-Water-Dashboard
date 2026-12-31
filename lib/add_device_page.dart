@@ -1,8 +1,8 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:scv_water_dashboard/gemini_service.dart';
 import 'package:scv_water_dashboard/deploy_service.dart';
 
@@ -35,6 +35,9 @@ class _AddDevicePageState extends State<AddDevicePage> {
   bool _isResearching = false;
   bool _isInspectingHardware = false;
   HardwareInspectResult? _hardwareResult;
+  // True once the user types in the ID field; until then the ID is
+  // regenerated from the schema type_id whenever a new schema is applied.
+  bool _idManuallyEdited = false;
   String? _schemaJson;
   Map<String, dynamic>? _parsedSchema;
 
@@ -82,28 +85,101 @@ class _AddDevicePageState extends State<AddDevicePage> {
     };
   }
 
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  /// Firestore doc IDs must not contain '/' or whitespace.
+  static final RegExp _idPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]*$');
+
+  // Sensor models this project actually supports. An AI-parsed type_id that
+  // matches none of these may be an invented model with fabricated fields
+  // (the LLM happily invents a schema for a nonsense part number), so it
+  // requires explicit user confirmation instead of silent acceptance.
+  static const List<String> _knownModels = [
+    'SCV_EMULATOR', 'EMULATOR', 'BME280', 'BMP280', 'BME680', 'DHT11',
+    'DHT22', 'AM2302', 'BH1750', 'HCSR04', 'HC_SR04', 'YF_S201', 'YFS201',
+    'MPU6050', 'MPU9250', 'DS18B20', 'SHT31', 'SHT30', 'SHT21', 'HTU21D',
+    'TSL2561', 'VEML7700', 'INA219', 'ADS1115', 'MQ2', 'MQ135', 'PMS5003',
+    'SDS011', 'SEN0546', 'A02YYUW', 'JSNSR04T',
+  ];
+
+  /// Reasons to distrust an AI-parsed schema; empty means it looks sane.
+  List<String> _schemaWarnings(Map<String, dynamic> schema) {
+    final warnings = <String>[];
+    final typeId = schema['type_id']?.toString().trim() ?? '';
+    if (typeId.isEmpty) {
+      warnings.add('AI 未回傳裝置型號（type_id）');
+    } else {
+      final normalized = typeId.toUpperCase().replaceAll('-', '_');
+      final known = _knownModels.any((m) => normalized.contains(m));
+      if (!known) {
+        warnings.add('型號「$typeId」不在已知支援清單中，可能是 AI 虛構的型號與欄位');
+      }
+    }
+    final fields = schema['fields'];
+    if (fields is! List || fields.isEmpty) {
+      warnings.add('AI 未回傳任何感測欄位');
+    } else {
+      for (final f in fields) {
+        if (f is! Map) {
+          warnings.add('有欄位格式不正確');
+          continue;
+        }
+        final key = f['key']?.toString().trim() ?? '';
+        final unit = f['unit']?.toString().trim() ?? '';
+        if (key.isEmpty) warnings.add('有欄位缺少 key');
+        if (unit.isEmpty) {
+          warnings.add('欄位「${key.isEmpty ? '?' : key}」缺少單位，數值可能不可信');
+        }
+      }
+    }
+    return warnings;
+  }
+
   void _applySchema(Map<String, dynamic> schemaMap) {
     _schemaJson = const JsonEncoder.withIndent('  ').convert(schemaMap);
     _parsedSchema = schemaMap;
-    if (_idController.text.isEmpty && schemaMap['type_id'] != null) {
-      _idController.text = "${schemaMap['type_id']}_001";
+    // Regenerate the auto ID when the schema/type changes, unless the user
+    // typed an ID themselves (previously a stale ID from an earlier parse
+    // silently survived a schema change).
+    final typeId = schemaMap['type_id']?.toString().trim() ?? '';
+    if (typeId.isNotEmpty &&
+        (!_idManuallyEdited || _idController.text.trim().isEmpty)) {
+      _idController.text = '${typeId}_001';
     }
   }
 
   Future<void> _analyze() async {
-    if (_manualController.text.isEmpty) return;
+    if (_manualController.text.trim().isEmpty) {
+      _showMessage('請先貼上裝置說明書或型號，再按 AI 解析');
+      return;
+    }
     setState(() => _isAnalyzing = true);
 
     try {
-      final jsonStr = await _geminiService.identifySensorSchema(
-        _manualController.text,
-      );
-      final schemaMap = jsonDecode(jsonStr) as Map<String, dynamic>;
+      final jsonStr = await _geminiService
+          .identifySensorSchema(_manualController.text)
+          .timeout(const Duration(seconds: 90));
+      final decoded = jsonDecode(jsonStr);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('AI 回傳的不是 JSON 物件');
+      }
+      final schemaMap = decoded;
       final hasError =
           schemaMap.containsKey('error') && schemaMap['error'] != null;
       final looksLikeEmulator = _manualController.text.toLowerCase().contains(
         'emulator',
       );
+      if (hasError && !looksLikeEmulator) {
+        // Previously the {"error": ...} map was applied as if it were a
+        // schema. Surface it instead.
+        _showMessage('解析失敗：${schemaMap['error']}');
+        return;
+      }
       final useFallback = hasError && looksLikeEmulator;
       final nextSchema = useFallback
           ? _buildEmulatorFallbackSchema()
@@ -114,15 +190,46 @@ class _AddDevicePageState extends State<AddDevicePage> {
         _applySchema(nextSchema);
       });
       if (useFallback) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("AI 配額受限，已自動套用 Emulator 本地範本。")),
-        );
+        _showMessage('AI 配額受限，已自動套用 Emulator 本地範本。');
+        return;
       }
+      // Require explicit confirmation for schemas that look invented or
+      // incomplete; cancelling discards the parse instead of saving it.
+      final warnings = _schemaWarnings(nextSchema);
+      if (warnings.isNotEmpty) {
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('請確認感測器型號'),
+            content: Text(
+              '${warnings.map((w) => '• $w').join('\n')}\n\n'
+              'AI 可能為不存在的型號編造欄位。請核對實體裝置與說明書後再繼續。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('取消套用'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: const Text('我已確認型號正確'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (confirmed != true) {
+          setState(() {
+            _parsedSchema = null;
+            _schemaJson = null;
+          });
+          _showMessage('已取消套用解析結果，請修正型號或說明後重新解析');
+        }
+      }
+    } on TimeoutException {
+      _showMessage('解析逾時（90 秒），請確認 AI 服務後重試');
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text("解析失敗: $e")));
+      _showMessage('解析失敗: $e');
     } finally {
       if (mounted) {
         setState(() => _isAnalyzing = false);
@@ -130,42 +237,106 @@ class _AddDevicePageState extends State<AddDevicePage> {
     }
   }
 
+  Map<String, dynamic> _sensorDocData(String id) {
+    return {
+      'id': id,
+      'site_id': _selectedSiteId,
+      'site_name': _selectedSiteName,
+      'place': _placeController.text.trim(),
+      'purpose': _purposeController.text.trim(),
+      'connection_profile': {
+        'protocol': _protocol,
+        'endpoint': _endpointController.text.trim(),
+        'topic': _topicController.text.trim(),
+        'ble_service_uuid': _bleServiceController.text.trim(),
+        'zigbee_ieee': _zigbeeIeeeController.text.trim(),
+        'status': 'pending',
+        'updated_at': FieldValue.serverTimestamp(),
+      },
+      'schema': _parsedSchema,
+      'created_at': FieldValue.serverTimestamp(),
+    };
+  }
+
+  /// Next free ID after [id]: bumps a trailing _NNN suffix (_001 -> _002),
+  /// or appends _002. Returns null if 100 candidates are all taken.
+  Future<String?> _nextFreeId(String id) async {
+    final match = RegExp(r'^(.*_)(\d+)$').firstMatch(id);
+    final prefix = match?.group(1) ?? '${id}_';
+    var n = match != null ? int.parse(match.group(2)!) + 1 : 2;
+    final sensors = FirebaseFirestore.instance.collection('sensors');
+    for (var i = 0; i < 100; i++, n++) {
+      final candidate = '$prefix${n.toString().padLeft(3, '0')}';
+      final snap = await sensors.doc(candidate).get();
+      if (!snap.exists) return candidate;
+    }
+    return null;
+  }
+
   Future<void> _save() async {
-    if (_idController.text.isEmpty || _parsedSchema == null) return;
+    var id = _idController.text.trim();
+    if (_parsedSchema == null) {
+      _showMessage('請先完成 AI 解析，取得裝置 schema');
+      return;
+    }
+    if (id.isEmpty) {
+      _showMessage('請填寫裝置 ID');
+      return;
+    }
+    if (!_idPattern.hasMatch(id)) {
+      _showMessage('裝置 ID 格式不正確：僅可用英數字、底線與連字號，不可含空白或 /');
+      return;
+    }
 
     try {
-      await FirebaseFirestore.instance
-          .collection('sensors')
-          .doc(_idController.text.trim())
-          .set({
-            'id': _idController.text.trim(),
-            'site_id': _selectedSiteId,
-            'site_name': _selectedSiteName,
-            'place': _placeController.text.trim(),
-            'purpose': _purposeController.text.trim(),
-            'connection_profile': {
-              'protocol': _protocol,
-              'endpoint': _endpointController.text.trim(),
-              'topic': _topicController.text.trim(),
-              'ble_service_uuid': _bleServiceController.text.trim(),
-              'zigbee_ieee': _zigbeeIeeeController.text.trim(),
-              'status': 'pending',
-              'updated_at': FieldValue.serverTimestamp(),
-            },
-            'schema': _parsedSchema,
-            'created_at': FieldValue.serverTimestamp(),
-          });
+      final sensors = FirebaseFirestore.instance.collection('sensors');
+      // Never silently overwrite an existing device: the auto ID
+      // {type_id}_001 collides for a second device of the same model.
+      final existing = await sensors.doc(id).get();
+      if (!mounted) return;
+      if (existing.exists) {
+        final suggested = await _nextFreeId(id);
+        if (!mounted) return;
+        if (suggested == null) {
+          _showMessage('裝置 ID「$id」已存在，且找不到可用編號，請手動換一個 ID');
+          return;
+        }
+        final useSuggested = await showDialog<bool>(
+          context: context,
+          builder: (dialogContext) => AlertDialog(
+            title: const Text('裝置 ID 已存在'),
+            content: Text(
+              '「$id」已有裝置紀錄，繼續儲存會覆寫它。\n'
+              '改用「$suggested」儲存這台新裝置？',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext, false),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialogContext, true),
+                child: Text('改用 $suggested'),
+              ),
+            ],
+          ),
+        );
+        if (!mounted) return;
+        if (useSuggested != true) {
+          _showMessage('已取消儲存，未覆寫既有裝置「$id」');
+          return;
+        }
+        id = suggested;
+        _idController.text = suggested;
+      }
+
+      await sensors.doc(id).set(_sensorDocData(id));
 
       if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text("裝置已新增！")));
+      _showMessage('裝置已新增！');
       Navigator.pop(context);
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text("儲存錯誤: $e")));
+      _showMessage('儲存錯誤: $e');
     }
   }
 
@@ -271,7 +442,17 @@ class _AddDevicePageState extends State<AddDevicePage> {
                             ),
                             const SizedBox(height: 8),
                             if (sectionTitle == '接線方式') ...[
-                              _buildWiringDiagram(_protocol, items.length),
+                              _buildWiringDiagram(_protocol, 1),
+                              const SizedBox(height: 4),
+                              const Text(
+                                '示意圖（非實際腳位）：實際 GPIO 與供電電壓請以下方文字步驟'
+                                '及感測器規格為準。例如 I2C 感測器（如 BME280）通常為 '
+                                '3.3V、SDA=GPIO2、SCL=GPIO3，勿依圖假設 5V。',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: Colors.redAccent,
+                                ),
+                              ),
                               const SizedBox(height: 8),
                             ],
                             ...items.map((item) => Padding(
@@ -395,7 +576,15 @@ class _AddDevicePageState extends State<AddDevicePage> {
   }
 
   Future<void> _deployToPi() async {
-    if (_parsedSchema == null) return;
+    if (_parsedSchema == null) {
+      _showMessage('請先完成 AI 解析，取得裝置 schema');
+      return;
+    }
+    final deviceId = _idController.text.trim();
+    if (deviceId.isEmpty || !_idPattern.hasMatch(deviceId)) {
+      _showMessage('裝置 ID 格式不正確：僅可用英數字、底線與連字號，不可含空白或 /');
+      return;
+    }
     if (_selectedDevice == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('請先掃描並選擇樹莓派')),
@@ -406,7 +595,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
 
     try {
       final result = await _deployService.deploy(
-        deviceId: _idController.text.trim(),
+        deviceId: deviceId,
         sensorDescription: _manualController.text,
         protocol: _protocol,
         schema: _parsedSchema!,
@@ -420,6 +609,27 @@ class _AddDevicePageState extends State<AddDevicePage> {
       if (!mounted) return;
       setState(() => _isDeploying = false);
 
+      // A successful deploy used to leave no Firestore sensor record unless
+      // the user also pressed 確認新增. Create it now if absent; never
+      // overwrite an existing record.
+      var saveNote = '';
+      if (result.success) {
+        try {
+          final docRef =
+              FirebaseFirestore.instance.collection('sensors').doc(deviceId);
+          final existing = await docRef.get();
+          if (existing.exists) {
+            saveNote = '裝置紀錄「$deviceId」已存在，未覆寫。';
+          } else {
+            await docRef.set(_sensorDocData(deviceId));
+            saveNote = '裝置紀錄已儲存（ID：$deviceId）。';
+          }
+        } catch (e) {
+          saveNote = '部署成功，但裝置紀錄儲存失敗：$e，請按「確認新增」手動儲存。';
+        }
+        if (!mounted) return;
+      }
+
       showDialog(
         context: context,
         builder: (context) => AlertDialog(
@@ -430,6 +640,10 @@ class _AddDevicePageState extends State<AddDevicePage> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(result.message),
+                if (saveNote.isNotEmpty) ...[
+                  const SizedBox(height: 8),
+                  Text(saveNote),
+                ],
                 if (result.logs.isNotEmpty) ...[
                   const SizedBox(height: 12),
                   const Text('部署日誌：', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -460,10 +674,18 @@ class _AddDevicePageState extends State<AddDevicePage> {
   }
 
   Future<void> _researchSensor() async {
-    final model = _manualController.text.trim().isEmpty
-        ? 'BH1750'
-        : _manualController.text.trim();
-    final siteId = _selectedSiteId ?? '1';
+    final model = _manualController.text.trim();
+    if (model.isEmpty) {
+      _showMessage('請先填寫感測器型號，再進行研究');
+      return;
+    }
+    // No silent default site: researching against site '1' deployed the
+    // driver to whichever site that happened to be.
+    final siteId = _selectedSiteId;
+    if (siteId == null || siteId.isEmpty) {
+      _showMessage('請先選擇所屬場域，再進行研究（不會預設場域）');
+      return;
+    }
     setState(() => _isResearching = true);
 
     try {
@@ -621,12 +843,35 @@ class _AddDevicePageState extends State<AddDevicePage> {
             ],
             const SizedBox(height: 20),
             StreamBuilder<QuerySnapshot>(
+              // No orderBy('created_at'): Firestore silently excludes docs
+              // missing that field, which emptied this dropdown for sites
+              // created without it. Sort client-side instead.
               stream: FirebaseFirestore.instance
                   .collection('sites')
-                  .orderBy('created_at', descending: true)
                   .snapshots(),
               builder: (context, snapshot) {
-                final docs = snapshot.data?.docs ?? [];
+                final docs = [...(snapshot.data?.docs ?? [])];
+                docs.sort((a, b) {
+                  int createdMillis(QueryDocumentSnapshot doc) {
+                    final v =
+                        (doc.data() as Map<String, dynamic>)['created_at'];
+                    return v is Timestamp ? v.millisecondsSinceEpoch : -1;
+                  }
+
+                  final byCreated = createdMillis(b).compareTo(
+                    createdMillis(a),
+                  );
+                  if (byCreated != 0) return byCreated;
+                  final aName =
+                      (a.data() as Map<String, dynamic>)['name']
+                          ?.toString() ??
+                      '';
+                  final bName =
+                      (b.data() as Map<String, dynamic>)['name']
+                          ?.toString() ??
+                      '';
+                  return aName.compareTo(bName);
+                });
                 final items = docs.map((doc) {
                   final data = doc.data() as Map<String, dynamic>;
                   return DropdownMenuItem<String>(
@@ -665,7 +910,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
                     });
                   },
                   decoration: const InputDecoration(
-                    labelText: '所屬場域（可選）',
+                    labelText: '所屬場域（研究前必選）',
                     border: OutlineInputBorder(),
                   ),
                 );
@@ -674,6 +919,7 @@ class _AddDevicePageState extends State<AddDevicePage> {
             const SizedBox(height: 10),
             TextField(
               controller: _idController,
+              onChanged: (_) => _idManuallyEdited = true,
               decoration: const InputDecoration(
                 labelText: "裝置 ID (配對碼)",
                 border: OutlineInputBorder(),
@@ -1087,14 +1333,15 @@ class _WiringDiagramPainter extends CustomPainter {
     _drawText(canvas, '樹莓派', Offset(piRect.center.dx - 18, piRect.center.dy - 6), textStyle);
     _drawText(canvas, 'GPIO', Offset(piRect.center.dx - 14, piRect.center.dy + 8), textStyle);
 
-    // GPIO 腳位（右側邊緣）
-    final gpioPins = [17, 27, 22, 23, 24, 25, 5, 6];
+    // 示意接點（右側邊緣）：刻意不標 GPIO 編號，避免與文字步驟矛盾
+    // （舊版固定畫 GPIO17/27… 與 5V，與 BME280 的 GPIO2/3、3.3V 不符）。
     final pinStartY = 55.0;
     final pinSpacing = 14.0;
-    for (int i = 0; i < gpioPins.length && i < 8; i++) {
+    const pinLabels = ['VCC', 'GND', '訊號/匯流排'];
+    for (int i = 0; i < pinLabels.length; i++) {
       final y = pinStartY + i * pinSpacing;
       canvas.drawCircle(Offset(piRect.right - 4, y), 3, pinPaint);
-      _drawText(canvas, 'GPIO${gpioPins[i]}', Offset(piRect.right + 4, y - 5), textStyle);
+      _drawText(canvas, pinLabels[i], Offset(piRect.right + 4, y - 5), textStyle);
     }
 
     // 感測器方塊（右側）
@@ -1111,26 +1358,26 @@ class _WiringDiagramPainter extends CustomPainter {
         RRect.fromRectAndRadius(sensorRect, const Radius.circular(6)),
         sensorPaint,
       );
-      _drawText(canvas, '感測器 ${i + 1}', Offset(sensorRect.center.dx - 22, sensorRect.center.dy - 5), textStyle);
+      _drawText(canvas, '感測器模組', Offset(sensorRect.center.dx - 24, sensorRect.center.dy - 5), textStyle);
 
       // 每條感測器三條線：紅（VCC）、黑（GND）、黃（Signal）
-      final pinY = pinStartY + i * pinSpacing;
+      final pinY = pinStartY + 2 * pinSpacing; // 訊號/匯流排 row
       final sensorLeft = sensorRect.left;
       final sensorY = sensorRect.center.dy;
 
-      // 紅線：5V
+      // 紅線：VCC（電壓依規格，勿假設 5V）
       canvas.drawLine(Offset(piRect.right - 4, pinStartY), Offset(sensorLeft, sensorY - 6), wireRed);
       // 黑線：GND
-      canvas.drawLine(Offset(piRect.right - 4, pinStartY + 4), Offset(sensorLeft, sensorY), wireBlack);
+      canvas.drawLine(Offset(piRect.right - 4, pinStartY + pinSpacing), Offset(sensorLeft, sensorY), wireBlack);
       // 黃線：Signal
       canvas.drawLine(Offset(piRect.right - 4, pinY), Offset(sensorLeft, sensorY + 6), wireYellow);
     }
 
     // 圖例
     final legendY = size.height - 24;
-    _drawLegend(canvas, 20, legendY, '5V', Colors.red);
-    _drawLegend(canvas, 70, legendY, 'GND', Colors.black);
-    _drawLegend(canvas, 120, legendY, 'Signal', Colors.amber.shade700);
+    _drawLegend(canvas, 20, legendY, 'VCC（依規格）', Colors.red);
+    _drawLegend(canvas, 110, legendY, 'GND', Colors.black);
+    _drawLegend(canvas, 160, legendY, 'Signal', Colors.amber.shade700);
   }
 
   void _drawText(Canvas canvas, String text, Offset offset, TextStyle style) {

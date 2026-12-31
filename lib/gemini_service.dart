@@ -10,10 +10,13 @@ import 'package:http/http.dart' as http;
 /// 桌面/mobile：直接打 127.0.0.1:8090。
 class GeminiService {
   static const String _llmBaseOverride = String.fromEnvironment('SCV_LLM_BASE');
+  static const String _aiBaseOverride =
+      String.fromEnvironment('SCV_AI_BASE_URL');
   static const String _model = 'inkling-2-mini';
 
   static String get _base {
     if (_llmBaseOverride.isNotEmpty) return _llmBaseOverride;
+    if (_aiBaseOverride.isNotEmpty) return _aiBaseOverride;
     if (kIsWeb) return Uri.base.origin;
     return 'http://127.0.0.1:8090';
   }
@@ -61,16 +64,21 @@ class GeminiService {
         // inkling 是推理模型：預算需容納思考 + 最終答案
         'max_tokens': maxTokens + 2048,
       }),
-    );
+      // 本機推理模型（含思考預算）可能需要較久；給 90 秒而非一般 API 的 15-30 秒。
+    ).timeout(const Duration(seconds: 90));
 
     if (response.statusCode != 200) {
       throw Exception('LLM $_endpoint error: ${response.statusCode} ${response.body}');
     }
 
-    final data = jsonDecode(utf8.decode(response.bodyBytes)) as Map<String, dynamic>;
-    final choices = data['choices'] as List?;
-    if (choices == null || choices.isEmpty) return '';
-    var text = (choices.first['message']?['content'] as String?)?.trim() ?? '';
+    final decoded = jsonDecode(utf8.decode(response.bodyBytes));
+    if (decoded is! Map) return '';
+    final choices = decoded['choices'];
+    if (choices is! List || choices.isEmpty) return '';
+    final first = choices.first;
+    final message = first is Map ? first['message'] : null;
+    final content = message is Map ? message['content'] : null;
+    var text = (content is String ? content : '').trim();
 
     // 去除 <think> 標籤與 markdown 程式碼區塊
     text = text.replaceAll(RegExp(r'<think>[\s\S]*?</think>'), '').trim();
@@ -121,8 +129,11 @@ class GeminiService {
         temperature: 0.1,
         maxTokens: 256,
       );
-      final Map<String, dynamic> data = jsonDecode(text);
-      return data.map((key, value) => MapEntry(key, value.toString()));
+      final decoded = jsonDecode(text);
+      if (decoded is! Map) throw const FormatException('icon suggestion is not a JSON object');
+      return decoded.map(
+        (key, value) => MapEntry(key.toString(), value.toString()),
+      );
     } catch (_) {
       return {
         'emoji': '💧',
@@ -181,11 +192,17 @@ Return ONLY valid JSON. No conversational text.
         temperature: 0.1,
         maxTokens: 512,
       );
-      return text.isNotEmpty ? text : "{}";
+      // 失敗時回傳可區分的 {"error": ...}，不要回傳 "{}" 讓呼叫端
+      // 把空物件當成正常 schema 套用。呼叫端應檢查 'error' 鍵。
+      if (text.isEmpty) {
+        return jsonEncode({'error': 'AI returned an empty schema'});
+      }
+      return text;
     } catch (e) {
       final errorText = e.toString();
       debugPrint("Schema Generation Error: $errorText");
-      return '{"error": "$errorText"}';
+      // 用 jsonEncode 而非字串拼接，避免錯誤訊息中的引號/換行破壞 JSON。
+      return jsonEncode({'error': errorText});
     }
   }
 
@@ -195,7 +212,8 @@ Return ONLY valid JSON. No conversational text.
     required Map<String, dynamic>? schema,
   }) async {
     try {
-      final fields = schema?['fields'] as List<dynamic>? ?? [];
+      final rawFields = schema?['fields'];
+      final fields = rawFields is List ? rawFields.whereType<Map>() : const <Map>[];
       final fieldSummary = fields
           .map((f) {
             final key = f['key']?.toString() ?? '';
@@ -249,8 +267,11 @@ ${fieldSummary.isEmpty ? '（無特定欄位）' : fieldSummary}
         maxTokens: 1024,
       );
 
-      final data = jsonDecode(text) as Map<String, dynamic>;
-      return data;
+      final decoded = jsonDecode(text);
+      if (decoded is! Map) {
+        throw const FormatException('hardware guide is not a JSON object');
+      }
+      return decoded.cast<String, dynamic>();
     } catch (e) {
       debugPrint('Hardware Guide Error: $e');
       return {

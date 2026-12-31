@@ -8,7 +8,6 @@ import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'package:scv_water_dashboard/add_device_page.dart';
@@ -174,97 +173,14 @@ class WaterDashboardApp extends StatelessWidget {
   }
 }
 
-class _FirebaseAutoZeroFiller extends StatefulWidget {
+// Pass-through: the frontend must not write readings. Zero-fill for stale
+// devices, if wanted, belongs in the backend/emulator, not the dashboard.
+class _FirebaseAutoZeroFiller extends StatelessWidget {
   final Widget child;
   const _FirebaseAutoZeroFiller({required this.child});
 
   @override
-  State<_FirebaseAutoZeroFiller> createState() =>
-      _FirebaseAutoZeroFillerState();
-}
-
-class _FirebaseAutoZeroFillerState extends State<_FirebaseAutoZeroFiller> {
-  Timer? _timer;
-
-  @override
-  void initState() {
-    super.initState();
-    // 每分鐘檢查一次
-    _timer = Timer.periodic(
-      const Duration(minutes: 1),
-      (_) => _checkAndFillZeros(),
-    );
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _checkAndFillZeros() async {
-    try {
-      final sensors = await FirebaseFirestore.instance
-          .collection('sensors')
-          .get();
-      for (final sensorDoc in sensors.docs) {
-        final sensorData = sensorDoc.data();
-        final deviceId = sensorData['id']?.toString() ?? sensorDoc.id;
-        final schema =
-            (sensorData['schema'] as Map?)?.cast<String, dynamic>() ?? {};
-
-        final readings = await FirebaseFirestore.instance
-            .collection('readings')
-            .doc(deviceId)
-            .collection('stream')
-            .orderBy('timestamp', descending: true)
-            .limit(1)
-            .get();
-
-        if (readings.docs.isEmpty) continue;
-
-        final latestDoc = readings.docs.first;
-        final latestData = latestDoc.data();
-        final ts = latestData['timestamp'];
-        final lastMillis = _toEpochMillis(ts);
-        final nowMillis = DateTime.now().millisecondsSinceEpoch;
-
-        // 如果超過 2 分鐘沒資料 (預設 stale 門檻)
-        if (nowMillis - lastMillis > 120000) {
-          final totalFlow = _deviceTotalFlow(schema, latestData);
-          // 如果最後一筆流量大於 0，則補一筆 0 以歸零
-          // 如果最後一筆已經是 0，則不補，以節省 quota
-          if (totalFlow > 0) {
-            final zeroData = <String, dynamic>{
-              'timestamp': FieldValue.serverTimestamp(),
-            };
-            final fields = (schema['fields'] as List? ?? []).whereType<Map>();
-            for (final f in fields) {
-              final key = f['key']?.toString();
-              if (key != null) {
-                zeroData[key] = 0.0;
-              }
-            }
-            await FirebaseFirestore.instance
-                .collection('readings')
-                .doc(deviceId)
-                .collection('stream')
-                .add(zeroData);
-            debugPrint(
-              '[_FirebaseAutoZeroFiller] Auto-supplemented zero reading for $deviceId',
-            );
-          }
-        }
-      }
-    } catch (e) {
-      debugPrint('[_FirebaseAutoZeroFiller] Error: $e');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return widget.child;
-  }
+  Widget build(BuildContext context) => child;
 }
 
 class MyApp extends StatelessWidget {
@@ -298,6 +214,16 @@ bool _isDeviceAbnormal(
   return false;
 }
 
+bool _isFlowField(Map f) {
+  final key = (f['key']?.toString() ?? '').toLowerCase();
+  final unit = (f['unit']?.toString() ?? '').trim().toLowerCase();
+  return key.contains('flow') ||
+      unit == 'ml/s' ||
+      unit == 'l/min' ||
+      unit == 'l/s';
+}
+
+/// Sum of flow-like fields only (temperature/humidity/etc. excluded).
 double _deviceTotalFlow(
   Map<String, dynamic> schema,
   Map<String, dynamic> latestData,
@@ -306,17 +232,89 @@ double _deviceTotalFlow(
   final fields = (schema['fields'] as List<dynamic>? ?? []).whereType<Map>();
   for (final f in fields) {
     final key = f['key']?.toString();
-    if (key == null || key.isEmpty) continue;
+    if (key == null || key.isEmpty || !_isFlowField(f)) continue;
     sum += _toDouble(latestData[key]);
   }
   return sum;
 }
 
+/// Latest readings across all devices. Tries the ordered collection-group
+/// query; if the COLLECTION_GROUP_DESC index is missing
+/// (failed-precondition), falls back to unordered + client-side sort
+/// (callers already sort by timestamp in memory).
+Stream<QuerySnapshot> _collectionGroupStream(int limit) {
+  late StreamController<QuerySnapshot> controller;
+  StreamSubscription<QuerySnapshot>? sub;
+  void listenUnordered() {
+    sub = FirebaseFirestore.instance
+        .collectionGroup('stream')
+        .limit(limit)
+        .snapshots()
+        .listen(
+          (snap) {
+            if (!controller.isClosed) controller.add(snap);
+          },
+          onError: (Object e) {
+            if (!controller.isClosed) controller.addError(e);
+          },
+        );
+  }
+
+  controller = StreamController<QuerySnapshot>(
+    onListen: () {
+      sub = FirebaseFirestore.instance
+          .collectionGroup('stream')
+          .orderBy('timestamp', descending: true)
+          .limit(limit)
+          .snapshots()
+          .listen(
+            (snap) {
+              if (!controller.isClosed) controller.add(snap);
+            },
+            onError: (Object e) {
+              if (e.toString().contains('failed-precondition')) {
+                sub?.cancel();
+                listenUnordered();
+              } else if (!controller.isClosed) {
+                controller.addError(e);
+              }
+            },
+          );
+    },
+    onCancel: () => sub?.cancel(),
+  );
+  return controller.stream;
+}
+
+Future<QuerySnapshot> _collectionGroupGet(int limit) async {
+  try {
+    return await FirebaseFirestore.instance
+        .collectionGroup('stream')
+        .orderBy('timestamp', descending: true)
+        .limit(limit)
+        .get();
+  } on FirebaseException catch (e) {
+    if (e.code != 'failed-precondition') rethrow;
+    return FirebaseFirestore.instance
+        .collectionGroup('stream')
+        .limit(limit)
+        .get();
+  }
+}
+
 int _toEpochMillis(dynamic value) {
   if (value is Timestamp) return value.millisecondsSinceEpoch;
   if (value is DateTime) return value.millisecondsSinceEpoch;
-  if (value is num) return value.toInt();
-  if (value is String) return DateTime.tryParse(value)?.millisecondsSinceEpoch ?? 0;
+  if (value is num) {
+    final v = value.toDouble();
+    // Heuristic: < 1e11 is epoch seconds, otherwise epoch millis.
+    return v.abs() < 1e11 ? (v * 1000).toInt() : v.toInt();
+  }
+  if (value is String) {
+    final numeric = double.tryParse(value);
+    if (numeric != null) return _toEpochMillis(numeric);
+    return DateTime.tryParse(value)?.millisecondsSinceEpoch ?? 0;
+  }
   return 0;
 }
 
@@ -326,7 +324,9 @@ bool _isReadingFresh(dynamic value, {int thresholdMs = 20000}) {
   final millis = _toEpochMillis(value);
   if (millis <= 0) return false;
   final now = DateTime.now().millisecondsSinceEpoch;
-  return (now - millis).abs() <= thresholdMs;
+  final ageMs = now - millis;
+  // Allow small clock skew, but far-future timestamps are not fresh.
+  return ageMs >= -5000 && ageMs <= thresholdMs;
 }
 
 String _formatNowLabel(DateTime now) {
@@ -362,7 +362,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void _showDemoGuide() {
     showDialog(
       context: context,
-      barrierDismissible: false,
+      barrierDismissible: true,
       builder: (context) => const _DemoGuideDialog(),
     );
   }
@@ -743,6 +743,9 @@ class _MiniSensorMonitoringList extends StatelessWidget {
           .limit(6)
           .snapshots(),
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const AppCard(child: Text('感測器資料暫時無法讀取，請稍後再試'));
+        }
         if (!snapshot.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
@@ -821,6 +824,8 @@ class _DashboardGaugeCardState extends State<DashboardGaugeCard> {
           } else {
             _pendingData = const {};
           }
+        }, onError: (Object e) {
+          _pendingData = const {};
         });
 
     // Throttle UI updates to every 2 seconds & zero-out stale data
@@ -863,6 +868,22 @@ class _DashboardGaugeCardState extends State<DashboardGaugeCard> {
 
     final fields = (widget.schema['fields'] as List? ?? []).whereType<Map>();
     final totalVal = _deviceTotalFlow(widget.schema, latest);
+    final hasFlowField = fields.any(_isFlowField);
+    final String badgeText;
+    if (latest.isEmpty) {
+      badgeText = '無資料';
+    } else if (hasFlowField) {
+      badgeText = '${totalVal.toStringAsFixed(1)} mL/s';
+    } else if (fields.isNotEmpty) {
+      final first = fields.first;
+      final unit = first['unit']?.toString() ?? '';
+      final v = _toDouble(latest[first['key']?.toString()]);
+      badgeText = unit.isEmpty
+          ? v.toStringAsFixed(1)
+          : '${v.toStringAsFixed(1)} $unit';
+    } else {
+      badgeText = '無資料';
+    }
 
     return InkWell(
       borderRadius: BorderRadius.circular(20),
@@ -919,7 +940,7 @@ class _DashboardGaugeCardState extends State<DashboardGaugeCard> {
                   ],
                 ),
                 child: Text(
-                  "${totalVal.toStringAsFixed(1)} mL/s",
+                  badgeText,
                   style: const TextStyle(
                     fontWeight: FontWeight.w900,
                     color: Colors.white,
@@ -983,7 +1004,11 @@ class _DashboardGaugeCardState extends State<DashboardGaugeCard> {
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
                                   Text(
-                                    val.toStringAsFixed(unit == '°C' ? 1 : 0),
+                                    latest.isEmpty
+                                        ? '—'
+                                        : val.toStringAsFixed(
+                                            unit == '°C' ? 1 : 0,
+                                          ),
                                     style: TextStyle(
                                       fontSize: 16,
                                       fontWeight: FontWeight.w900,
@@ -1137,20 +1162,15 @@ class _DashboardChartFromFirestoreState
   @override
   void initState() {
     super.initState();
-    _subscription = FirebaseFirestore.instance
-        .collectionGroup('stream')
-        .orderBy('timestamp', descending: true)
-        .limit(240)
-        .snapshots()
-        .listen(
-          (snap) {
-            _latestSnapshot = snap;
-            _error = null;
-          },
-          onError: (e) {
-            _error = e.toString();
-          },
-        );
+    _subscription = _collectionGroupStream(240).listen(
+      (snap) {
+        _latestSnapshot = snap;
+        _error = null;
+      },
+      onError: (Object e) {
+        _error = '圖表資料暫時無法讀取，請稍後再試。';
+      },
+    );
 
     _uiUpdateTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       if (mounted && _latestSnapshot != null) {
@@ -1260,10 +1280,10 @@ class _DashboardChartFromFirestoreState
         intervalMinutes: _selectedInterval == '1h' ? 60 : 1,
       );
 
+      if (!mounted) return;
       setState(() {
         _aiSuggestedSeries = forecast.forecast.map((f) => f.yhat).toList();
       });
-      if (!mounted) return;
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('已生成未來 24 小時用水預測 (Prophet)')));
@@ -1271,7 +1291,7 @@ class _DashboardChartFromFirestoreState
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('生成失敗：$e')));
+      ).showSnackBar(const SnackBar(content: Text('生成失敗，請稍後再試')));
     } finally {
       if (mounted) setState(() => _optimizing = false);
     }
@@ -1281,10 +1301,7 @@ class _DashboardChartFromFirestoreState
   Widget build(BuildContext context) {
     if (_error != null) {
       return AppCard(
-        child: Text(
-          '圖表資料讀取失敗：$_error',
-          style: const TextStyle(color: _scvDanger),
-        ),
+        child: Text(_error!, style: const TextStyle(color: _scvDanger)),
       );
     }
     if (_latestSnapshot == null) {
@@ -1756,25 +1773,22 @@ class _OptimizePageState extends State<OptimizePage> {
   Future<void> _fetchAiAdvice() async {
     try {
       // 獲取最近的數據作為上下文
-      final snap = await FirebaseFirestore.instance
-          .collectionGroup('stream')
-          .orderBy('timestamp', descending: true)
-          .limit(20)
-          .get();
+      final snap = await _collectionGroupGet(20);
 
       String contextData = '無數據';
       if (snap.docs.isNotEmpty) {
         // 在記憶體中手動排序
         final sortedDocs = [...snap.docs];
         sortedDocs.sort((a, b) {
-          final aa = (a.data())['timestamp'];
-          final bb = (b.data())['timestamp'];
+          final aa = ((a.data() as Map?) ?? const {})['timestamp'];
+          final bb = ((b.data() as Map?) ?? const {})['timestamp'];
           return _toEpochMillis(bb).compareTo(_toEpochMillis(aa));
         });
 
         contextData = sortedDocs
             .map((d) {
-              final data = Map<String, dynamic>.from(d.data());
+              final data =
+                  Map<String, dynamic>.from((d.data() as Map?) ?? const {});
               // 處理 Timestamp 無法 JSON 序列化的問題
               data.forEach((key, value) {
                 if (value is Timestamp) {
@@ -1796,7 +1810,7 @@ class _OptimizePageState extends State<OptimizePage> {
     } catch (e) {
       if (mounted) {
         setState(() {
-          _aiSuggestions = '建議產生失敗：$e';
+          _aiSuggestions = '建議產生失敗，請稍後再試。';
           _loading = false;
         });
       }
@@ -1892,77 +1906,29 @@ class _OptimizePageState extends State<OptimizePage> {
   }
 }
 
-class SensorManagementPage extends StatefulWidget {
+class SensorManagementPage extends StatelessWidget {
   const SensorManagementPage({super.key});
-
-  @override
-  State<SensorManagementPage> createState() => _SensorManagementPageState();
-}
-
-class _SensorManagementPageState extends State<SensorManagementPage> {
-  final _nameController = TextEditingController();
-  final _modelController = TextEditingController();
-  final _roomController = TextEditingController();
-  final _keywordController = TextEditingController();
-
-  @override
-  void dispose() {
-    _nameController.dispose();
-    _modelController.dispose();
-    _roomController.dispose();
-    _keywordController.dispose();
-    super.dispose();
-  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Add Your Sensor')),
+      appBar: AppBar(title: const Text('Sensor Lists')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           AppCard(
-            child: Column(
-              children: [
-                TextField(
-                  controller: _nameController,
-                  decoration: const InputDecoration(labelText: 'Name'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _modelController,
-                  decoration: const InputDecoration(labelText: 'Model'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _roomController,
-                  decoration: const InputDecoration(labelText: 'Room ID'),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _keywordController,
-                  decoration: const InputDecoration(labelText: 'Keyword'),
-                ),
-                const SizedBox(height: 10),
-                const DropdownMenu(
-                  dropdownMenuEntries: [
-                    DropdownMenuEntry(value: 'wifi', label: 'Network: Wi-Fi'),
-                    DropdownMenuEntry(value: 'mqtt', label: 'Network: MQTT'),
-                    DropdownMenuEntry(value: 'ble', label: 'Network: BLE'),
-                    DropdownMenuEntry(
-                      value: 'zigbee',
-                      label: 'Network: Zigbee',
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                const ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(Icons.auto_awesome, color: _scvPrimary),
-                  title: Text('AI Onboarding Status'),
-                  subtitle: Text('Ready'),
-                ),
-              ],
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(Icons.add_circle_outline, color: _scvPrimary),
+              title: const Text('新增裝置'),
+              subtitle: const Text('前往新增裝置頁面完成感測器設定'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () {
+                Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const AddDevicePage()),
+                );
+              },
             ),
           ),
           const SizedBox(height: 12),
@@ -1979,12 +1945,17 @@ class _SensorListsFromFirestore extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('sensors')
-          .orderBy('created_at', descending: true)
-          .snapshots(),
+      // No orderBy('created_at'): legacy sensor docs may lack that field
+      // and would silently disappear from the list.
+      stream: FirebaseFirestore.instance.collection('sensors').snapshots(),
       builder: (context, snapshot) {
-        final docs = snapshot.data?.docs ?? [];
+        if (snapshot.hasError) return const Text('感測器資料暫時無法讀取');
+        final docs = [...?snapshot.data?.docs];
+        docs.sort((a, b) {
+          final aa = (a.data() as Map<String, dynamic>)['created_at'];
+          final bb = (b.data() as Map<String, dynamic>)['created_at'];
+          return _toEpochMillis(bb).compareTo(_toEpochMillis(aa));
+        });
         final byRoom = <String, List<Map<String, dynamic>>>{};
         for (final d in docs) {
           final data = d.data() as Map<String, dynamic>;
@@ -2211,7 +2182,9 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
       context: context,
       builder: (context) => AlertDialog(
         title: const Text('刪除裝置'),
-        content: Text('確定刪除裝置 $deviceId？\n（僅刪除 sensors 文件）'),
+        content: Text(
+          '確定刪除裝置 $deviceId？\n將一併刪除其 readings 歷史資料，無法復原。',
+        ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -2225,10 +2198,37 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
       ),
     );
     if (ok != true) return;
-    await FirebaseFirestore.instance
-        .collection('sensors')
-        .doc(sensorDocId)
-        .delete();
+    try {
+      // Delete only this device's readings/{id}/stream docs, in batches.
+      final streamRef = FirebaseFirestore.instance
+          .collection('readings')
+          .doc(deviceId)
+          .collection('stream');
+      while (true) {
+        final page = await streamRef.limit(400).get();
+        if (page.docs.isEmpty) break;
+        final batch = FirebaseFirestore.instance.batch();
+        for (final doc in page.docs) {
+          batch.delete(doc.reference);
+        }
+        await batch.commit();
+        if (page.docs.length < 400) break;
+      }
+      await FirebaseFirestore.instance
+          .collection('readings')
+          .doc(deviceId)
+          .delete();
+      await FirebaseFirestore.instance
+          .collection('sensors')
+          .doc(sensorDocId)
+          .delete();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('刪除失敗，請稍後再試')));
+      return;
+    }
     if (!mounted) return;
     ScaffoldMessenger.of(
       context,
@@ -2246,10 +2246,8 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
     String sensorDocId,
     String currentSiteId,
   ) async {
-    final sites = await FirebaseFirestore.instance
-        .collection('sites')
-        .orderBy('created_at', descending: true)
-        .get();
+    // No orderBy('created_at'): legacy site docs may lack that field.
+    final sites = await FirebaseFirestore.instance.collection('sites').get();
     if (!mounted) return;
     String? selected = currentSiteId.isEmpty ? null : currentSiteId;
     final chosen = await showDialog<String>(
@@ -2306,13 +2304,10 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('sensors')
-          .orderBy('created_at', descending: true)
-          .snapshots(),
+      stream: FirebaseFirestore.instance.collection('sensors').snapshots(),
       builder: (context, snapshot) {
         if (snapshot.hasError) {
-          return Center(child: Text("錯誤: ${snapshot.error}"));
+          return const Center(child: Text('裝置資料暫時無法讀取，請稍後再試'));
         }
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Center(child: CircularProgressIndicator());
@@ -2323,14 +2318,10 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
 
         final devices = snapshot.data!.docs;
         return StreamBuilder<QuerySnapshot>(
-          stream: FirebaseFirestore.instance
-              .collectionGroup('stream')
-              .orderBy('timestamp', descending: true)
-              .limit(1200)
-              .snapshots(),
+          stream: _collectionGroupStream(1200),
           builder: (context, readingSnap) {
             if (readingSnap.hasError) {
-              return Center(child: Text("讀取失敗: ${readingSnap.error}"));
+              return const Center(child: Text('即時讀值暫時無法讀取，請稍後再試'));
             }
             final docs = readingSnap.data?.docs ?? [];
             // 在記憶體中手動排序，避免索引報報錯
@@ -2521,6 +2512,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
   }
 
   Future<void> _runAnalysis({bool autoTriggered = false}) async {
+    if (_loading) return;
     final siteId = _selectedSiteId;
     if (siteId == null || siteId.isEmpty) {
       if (!autoTriggered && mounted) {
@@ -2539,7 +2531,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
           .get();
 
       if (sensorQuery.docs.isEmpty) {
-        setState(() => _result = '此場域目前沒有裝置可分析。');
+        if (mounted) setState(() => _result = '此場域目前沒有裝置可分析。');
         return;
       }
 
@@ -2559,7 +2551,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
             .doc(deviceId)
             .collection('stream')
             .orderBy('timestamp', descending: true)
-            .limit(10) // 增加讀取筆數
+            .limit(10)
             .get();
 
         if (query.docs.isEmpty) {
@@ -2575,7 +2567,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
           return _toEpochMillis(bb).compareTo(_toEpochMillis(aa));
         });
 
-        for (final doc in sortedDocs.take(5)) {
+        for (final doc in sortedDocs.skip(sortedDocs.length > 5 ? sortedDocs.length - 5 : 0)) {
           final data = doc.data();
           final ts = data['timestamp'];
           final map = Map<String, dynamic>.from(data)..remove('timestamp');
@@ -2586,7 +2578,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
       }
 
       if (summaryLines.isEmpty) {
-        setState(() => _result = '此場域裝置尚無資料可分析。');
+        if (mounted) setState(() => _result = '此場域裝置尚無資料可分析。');
         return;
       }
 
@@ -2594,9 +2586,9 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
       final prefixedQuestion =
           '場域：${_selectedSiteName ?? siteId}\n${_questionController.text.trim()}';
       final answer = await _gemini.ask(prefixedQuestion, summary);
-      setState(() => _result = answer);
+      if (mounted) setState(() => _result = answer);
     } catch (e) {
-      setState(() => _result = '分析失敗: $e');
+      if (mounted) setState(() => _result = '分析失敗，請稍後再試。');
     } finally {
       if (mounted) {
         setState(() => _loading = false);
@@ -2618,15 +2610,66 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
       child: Column(
         children: [
           StreamBuilder<QuerySnapshot>(
+            // No orderBy('created_at'): legacy site docs may lack that
+            // field and would silently vanish from this dropdown.
             stream: FirebaseFirestore.instance
                 .collection('sites')
-                .orderBy('created_at', descending: true)
                 .snapshots(),
             builder: (context, snapshot) {
+              if (snapshot.hasError) {
+                return const Text('場域資料暫時無法讀取，請稍後再試');
+              }
               if (!snapshot.hasData) {
                 return const LinearProgressIndicator();
               }
               final docs = snapshot.data!.docs;
+              if (docs.isEmpty) {
+                // Sites may exist only as site_id/site_name on sensors
+                // (seeded data); synthesize the dropdown from sensors.
+                return StreamBuilder<QuerySnapshot>(
+                  stream: FirebaseFirestore.instance
+                      .collection('sensors')
+                      .snapshots(),
+                  builder: (context, sensorSnap) {
+                    final seen = <String, String>{};
+                    for (final d in sensorSnap.data?.docs ?? const []) {
+                      final data = d.data() as Map<String, dynamic>;
+                      final sid = data['site_id']?.toString() ?? '';
+                      if (sid.isNotEmpty) {
+                        seen[sid] = data['site_name']?.toString() ?? sid;
+                      }
+                    }
+                    if (seen.isEmpty) {
+                      return const Text('目前沒有場域，請先新增場域');
+                    }
+                    final items = seen.entries
+                        .map(
+                          (e) => DropdownMenuItem<String>(
+                            value: e.key,
+                            child: Text('${e.value} (${e.key})'),
+                          ),
+                        )
+                        .toList();
+                    final valid =
+                        items.any((i) => i.value == _selectedSiteId)
+                        ? _selectedSiteId
+                        : null;
+                    return DropdownButtonFormField<String>(
+                      key: ValueKey(valid),
+                      initialValue: valid,
+                      items: items,
+                      onChanged: (value) => setState(() {
+                        _selectedSiteId = value;
+                        _selectedSiteName = seen[value];
+                      }),
+                      decoration: const InputDecoration(
+                        labelText: '選擇要分析的場域',
+                        border: OutlineInputBorder(),
+                      ),
+                    );
+                  },
+                );
+              }
               final items = docs.map((doc) {
                 final data = doc.data() as Map<String, dynamic>;
                 final id = data['id']?.toString() ?? doc.id;
@@ -2936,7 +2979,7 @@ class _ManualInputFormState extends State<_ManualInputForm> {
       if (!mounted) return;
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text('送出失敗: $e')));
+      ).showSnackBar(const SnackBar(content: Text('送出失敗，請稍後再試')));
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -3231,11 +3274,11 @@ class ConnectivityTab extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('sensors')
-          .orderBy('created_at', descending: true)
-          .snapshots(),
+      stream: FirebaseFirestore.instance.collection('sensors').snapshots(),
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const Center(child: Text('裝置資料暫時無法讀取，請稍後再試'));
+        }
         if (!snapshot.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
@@ -3310,11 +3353,11 @@ class DeviceSelectorField extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return StreamBuilder<QuerySnapshot>(
-      stream: FirebaseFirestore.instance
-          .collection('sensors')
-          .orderBy('created_at', descending: true)
-          .snapshots(),
+      stream: FirebaseFirestore.instance.collection('sensors').snapshots(),
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return const Text('裝置資料暫時無法讀取，請稍後再試');
+        }
         if (!snapshot.hasData) {
           return const LinearProgressIndicator();
         }
@@ -3402,41 +3445,46 @@ class _SiteManagementTabState extends State<SiteManagementTab> {
       stream: FirebaseFirestore.instance.collection('sites').snapshots(),
       builder: (context, siteSnap) {
         if (siteSnap.hasError) {
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Text('場域資料讀取失敗：${siteSnap.error}'),
-            ),
-          );
+          return const Center(child: Text('場域資料暫時無法讀取，請稍後再試'));
         }
         if (!siteSnap.hasData) {
           return const Center(child: CircularProgressIndicator());
         }
         final siteDocs = siteSnap.data!.docs;
-        if (siteDocs.isEmpty) {
-          return const Center(child: Text('目前沒有場域，請按右上角新增'));
-        }
         return StreamBuilder<QuerySnapshot>(
           stream: FirebaseFirestore.instance.collection('sensors').snapshots(),
           builder: (context, sensorSnap) {
             if (sensorSnap.hasError) {
-              return Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Text('感測器資料讀取失敗：${sensorSnap.error}'),
-                ),
-              );
+              return const Center(child: Text('感測器資料暫時無法讀取，請稍後再試'));
             }
             final sensorDocs = sensorSnap.data?.docs ?? const [];
+            // Sites may exist only as site_id/site_name on sensors
+            // (seeded data with no sites docs); synthesize rows for
+            // those so this tab matches what home shows.
+            final knownSiteIds = <String>{
+              for (final doc in siteDocs)
+                ((doc.data() as Map<String, dynamic>)['id']?.toString() ??
+                    doc.id),
+            };
+            final syntheticSites = <Map<String, String>>[];
+            for (final d in sensorDocs) {
+              final data = d.data() as Map<String, dynamic>;
+              final sid = data['site_id']?.toString() ?? '';
+              if (sid.isNotEmpty && knownSiteIds.add(sid)) {
+                syntheticSites.add({
+                  'id': sid,
+                  'name': data['site_name']?.toString() ?? sid,
+                });
+              }
+            }
+            if (siteDocs.isEmpty && syntheticSites.isEmpty) {
+              return const Center(child: Text('目前沒有場域，請按右上角新增'));
+            }
             return StreamBuilder<QuerySnapshot>(
-              stream: FirebaseFirestore.instance
-                  .collectionGroup('stream')
-                  .orderBy('timestamp', descending: true)
-                  .limit(1200)
-                  .snapshots(),
+              stream: _collectionGroupStream(1200),
               builder: (context, readingSnap) {
                 if (readingSnap.hasError) {
-                  return Center(child: Text("讀取失敗: ${readingSnap.error}"));
+                  return const Center(child: Text('即時讀值暫時無法讀取，請稍後再試'));
                 }
                 final readingDocs = readingSnap.data?.docs ?? [];
                 // 在記憶體中手動排序，避免索引報錯
@@ -3460,7 +3508,8 @@ class _SiteManagementTabState extends State<SiteManagementTab> {
                   }
                 }
 
-                final rows = siteDocs.map((doc) {
+                final rows = <Map<String, dynamic>>[
+                  ...siteDocs.map((doc) {
                   final site = doc.data() as Map<String, dynamic>;
                   final siteId = site['id']?.toString() ?? doc.id;
                   final siteName = site['name']?.toString() ?? siteId;
@@ -3492,7 +3541,40 @@ class _SiteManagementTabState extends State<SiteManagementTab> {
                     'abnormalCount': abnormalCount,
                     'totalFlow': totalFlow,
                   };
-                }).toList();
+                  }),
+                  ...syntheticSites.map((site) {
+                    final siteId = site['id']!;
+                    final related = sensorDocs.where((doc) {
+                      final data = doc.data() as Map<String, dynamic>;
+                      return data['site_id']?.toString() == siteId;
+                    }).toList();
+                    int abnormalCount = 0;
+                    double totalFlow = 0;
+                    for (final doc in related) {
+                      final sensor = doc.data() as Map<String, dynamic>;
+                      final id = sensor['id']?.toString() ?? '';
+                      final schema =
+                          (sensor['schema'] as Map?)
+                              ?.cast<String, dynamic>() ??
+                          <String, dynamic>{};
+                      final latest =
+                          latestByDevice[id] ?? <String, dynamic>{};
+                      if (_isDeviceAbnormal(schema, latest)) {
+                        abnormalCount++;
+                      }
+                      totalFlow += _deviceTotalFlow(schema, latest);
+                    }
+                    return <String, dynamic>{
+                      'docId': siteId,
+                      'id': siteId,
+                      'name': site['name']!,
+                      'description': '',
+                      'deviceCount': related.length,
+                      'abnormalCount': abnormalCount,
+                      'totalFlow': totalFlow,
+                    };
+                  }),
+                ];
 
                 if (_sortBy == 'name_asc') {
                   rows.sort(
@@ -3531,7 +3613,7 @@ class _SiteManagementTabState extends State<SiteManagementTab> {
                             border: Border.all(color: const Color(0xFFFFD9D9)),
                           ),
                           child: Text(
-                            '即時讀值載入失敗，已改顯示場域基本資料：$readingError',
+                            '即時讀值載入失敗，已改顯示場域基本資料',
                             style: const TextStyle(
                               fontSize: 12,
                               color: _scvDanger,
@@ -3745,12 +3827,12 @@ class _DeviceHistoryPageState extends State<DeviceHistoryPage> {
     }
     final text = error.toString();
     if (text.contains('failed-precondition') || text.contains('index')) {
-      return 'Firestore 索引尚未建立，請建立 readings/{device_id}/stream 的 timestamp 查詢索引後重試。';
+      return '歷史資料查詢尚未就緒（索引建立中），請稍後再試。';
     }
     if (text.contains('permission-denied')) {
-      return '沒有讀取權限，請確認 Firestore Rules。';
+      return '沒有讀取權限，請聯絡管理員。';
     }
-    return '讀取資料失敗：$text';
+    return '讀取資料失敗，請稍後再試。';
   }
 
   List<QueryDocumentSnapshot> _downsampleDocs(
@@ -4154,14 +4236,10 @@ class SiteDetailPage extends StatelessWidget {
           }
           final siteSensorDocs = snapshot.data!.docs;
           return StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collectionGroup('stream')
-                .orderBy('timestamp', descending: true)
-                .limit(1200)
-                .snapshots(),
+            stream: _collectionGroupStream(1200),
             builder: (context, readingSnap) {
               if (readingSnap.hasError) {
-                return Center(child: Text("讀取失敗: ${readingSnap.error}"));
+                return const Center(child: Text('即時讀值暫時無法讀取，請稍後再試'));
               }
               final readingDocs = readingSnap.data?.docs ?? [];
               // 在記憶體中手動排序，避免索引報錯
@@ -4339,6 +4417,9 @@ class SiteDeviceMiniCard extends StatelessWidget {
               .limit(120)
               .snapshots(),
           builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return const Text('讀值暫時無法讀取，請稍後再試');
+            }
             // 在記憶體中手動排序
             final readingDocs = snapshot.data?.docs ?? [];
             final sortedDocs = [...readingDocs];
@@ -4503,6 +4584,14 @@ class _DemoGuideDialogState extends State<_DemoGuideDialog> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            Align(
+              alignment: Alignment.centerRight,
+              child: IconButton(
+                icon: const Icon(Icons.close),
+                tooltip: '關閉',
+                onPressed: () => Navigator.pop(context),
+              ),
+            ),
             Text(stepData['image']!, style: const TextStyle(fontSize: 60)),
             const SizedBox(height: 16),
             Text(

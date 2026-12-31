@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:flutter/material.dart';
 
@@ -45,18 +47,49 @@ class _AddSitePageState extends State<AddSitePage> {
     }
   }
 
+  void _showMessage(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
+  /// Firestore doc IDs must not contain '/' or whitespace; keep them to a
+  /// conservative charset so an ID typed here is also safe in URLs/paths.
+  static final RegExp _idPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]*$');
+
   Future<void> _generateDescription() async {
     final name = _nameController.text.trim();
-    if (name.isEmpty) return;
+    if (name.isEmpty) {
+      _showMessage('請先填寫場域名稱，再產生敘述');
+      return;
+    }
 
     setState(() => _generating = true);
     try {
-      final text = await _gemini.generateSiteDescription(
-        siteName: name,
-        prompt: _promptController.text.trim(),
-      );
+      final text = await _gemini
+          .generateSiteDescription(
+            siteName: name,
+            prompt: _promptController.text.trim(),
+          )
+          .timeout(const Duration(seconds: 90));
       if (!mounted) return;
+      if (text.trim().isEmpty) {
+        _showMessage('產生失敗：AI 未回傳敘述，請重試或手動填寫');
+        return;
+      }
       setState(() => _descController.text = text);
+      // GeminiService swallows LLM errors and returns this canned text, so
+      // an exact match almost certainly means generation failed silently.
+      const fallback =
+          '此場域主要用於日常活動，建議優先監控主要用水設備的尖峰時段與異常流量。';
+      if (text.trim() == fallback) {
+        _showMessage('AI 產生可能失敗，已填入預設範本，請檢查並修改敘述');
+      }
+    } on TimeoutException {
+      _showMessage('產生逾時（90 秒），請確認 AI 服務後重試，或手動填寫敘述');
+    } catch (e) {
+      _showMessage('產生敘述失敗: $e');
     } finally {
       if (mounted) setState(() => _generating = false);
     }
@@ -65,11 +98,26 @@ class _AddSitePageState extends State<AddSitePage> {
   Future<void> _save() async {
     final id = _idController.text.trim();
     final name = _nameController.text.trim();
-    if (id.isEmpty || name.isEmpty) return;
+    if (id.isEmpty || name.isEmpty) {
+      _showMessage('請填寫場域 ID 與場域名稱');
+      return;
+    }
+    if (!_idPattern.hasMatch(id)) {
+      _showMessage('場域 ID 格式不正確：僅可用英數字、底線與連字號，不可含空白或 /');
+      return;
+    }
 
     setState(() => _saving = true);
     try {
-      await FirebaseFirestore.instance.collection('sites').doc(id).set({
+      final docRef = FirebaseFirestore.instance.collection('sites').doc(id);
+      // Never silently overwrite an existing site (set() would replace it).
+      final existing = await docRef.get();
+      if (!mounted) return;
+      if (existing.exists) {
+        _showMessage('場域 ID「$id」已存在，請換一個 ID，未覆寫原場域');
+        return;
+      }
+      await docRef.set({
         'id': id,
         'name': name,
         'description': _descController.text.trim(),
@@ -78,15 +126,13 @@ class _AddSitePageState extends State<AddSitePage> {
         'created_at': FieldValue.serverTimestamp(),
       });
       if (!mounted) return;
+      // Capture the messenger before popping; using context after pop can
+      // target a deactivated route and drop the confirmation.
+      final messenger = ScaffoldMessenger.of(context);
       Navigator.pop(context);
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(const SnackBar(content: Text('場域已新增')));
+      messenger.showSnackBar(const SnackBar(content: Text('場域已新增')));
     } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(
-        context,
-      ).showSnackBar(SnackBar(content: Text('新增場域失敗: $e')));
+      _showMessage('新增場域失敗: $e');
     } finally {
       if (mounted) setState(() => _saving = false);
     }
@@ -98,6 +144,7 @@ class _AddSitePageState extends State<AddSitePage> {
     _nameController.dispose();
     _promptController.dispose();
     _descController.dispose();
+    _ipController.dispose();
     super.dispose();
   }
 
@@ -145,7 +192,7 @@ class _AddSitePageState extends State<AddSitePage> {
                         child: CircularProgressIndicator(strokeWidth: 2),
                       )
                     : const Icon(Icons.auto_awesome),
-                label: const Text('GPT 產生場域敘述'),
+                label: Text(_generating ? '產生中（約 45 秒）…' : 'GPT 產生場域敘述'),
               ),
             ],
           ),

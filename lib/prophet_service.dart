@@ -3,10 +3,21 @@ import 'package:http/http.dart' as http;
 
 /// Client for the Prophet prediction service.
 /// Replaces Gemini-based curve prediction with proper time-series forecasting.
+///
+/// Backend URL can be overridden at build time (no trailing '/'):
+///   flutter build web --dart-define=SCV_PROPHET_BASE_URL=https://prophet.example.com
+/// Defaults to the local-dev service at http://localhost:8766. On a public
+/// website "localhost" is the visitor's own machine, so production builds
+/// must set the define (or front the service with a same-origin proxy).
 class ProphetService {
   final String baseUrl;
 
-  ProphetService({this.baseUrl = 'http://localhost:8766'});
+  ProphetService({String? baseUrl})
+      : baseUrl = baseUrl ??
+            const String.fromEnvironment(
+              'SCV_PROPHET_BASE_URL',
+              defaultValue: 'http://localhost:8766',
+            );
 
   /// Fetch historical readings from Firestore and get Prophet forecast.
   /// 
@@ -28,20 +39,25 @@ class ProphetService {
         'horizon_hours': horizonHours,
         'interval_minutes': intervalMinutes,
       }),
-    );
+    ).timeout(const Duration(seconds: 30));
 
     if (response.statusCode != 200) {
       throw Exception('Prophet predict failed: ${response.statusCode} ${response.body}');
     }
 
-    final data = jsonDecode(response.body) as Map<String, dynamic>;
-    return ProphetForecast.fromJson(data);
+    final decoded = jsonDecode(response.body);
+    if (decoded is! Map) {
+      throw const FormatException('Prophet predict response is not a JSON object');
+    }
+    return ProphetForecast.fromJson(decoded.cast<String, dynamic>());
   }
 
   /// Health check
   Future<bool> isHealthy() async {
     try {
-      final response = await http.get(Uri.parse('$baseUrl/health'));
+      final response = await http
+          .get(Uri.parse('$baseUrl/health'))
+          .timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } catch (_) {
       return false;
@@ -62,12 +78,19 @@ class ProphetForecast {
   });
 
   factory ProphetForecast.fromJson(Map<String, dynamic> json) {
+    final rawForecast = json['forecast'];
+    final rawModelInfo = json['model_info'];
     return ProphetForecast(
-      deviceId: json['device_id'] as String,
-      forecast: (json['forecast'] as List)
-          .map((e) => ForecastPoint.fromJson(e as Map<String, dynamic>))
-          .toList(),
-      modelInfo: ModelInfo.fromJson(json['model_info'] as Map<String, dynamic>),
+      deviceId: json['device_id']?.toString() ?? '',
+      forecast: rawForecast is List
+          ? rawForecast
+              .whereType<Map>()
+              .map((e) => ForecastPoint.fromJson(e.cast<String, dynamic>()))
+              .toList()
+          : const [],
+      modelInfo: ModelInfo.fromJson(
+        rawModelInfo is Map ? rawModelInfo.cast<String, dynamic>() : const {},
+      ),
     );
   }
 }
@@ -87,10 +110,10 @@ class ForecastPoint {
 
   factory ForecastPoint.fromJson(Map<String, dynamic> json) {
     return ForecastPoint(
-      timestamp: json['timestamp'] as int,
-      yhat: (json['yhat'] as num).toDouble(),
-      yhatLower: (json['yhat_lower'] as num).toDouble(),
-      yhatUpper: (json['yhat_upper'] as num).toDouble(),
+      timestamp: _asInt(json['timestamp']),
+      yhat: _asDouble(json['yhat']),
+      yhatLower: _asDouble(json['yhat_lower']),
+      yhatUpper: _asDouble(json['yhat_upper']),
     );
   }
 }
@@ -110,10 +133,24 @@ class ModelInfo {
 
   factory ModelInfo.fromJson(Map<String, dynamic> json) {
     return ModelInfo(
-      trainingPoints: json['training_points'] as int,
-      intervalMinutes: json['interval_minutes'] as int,
-      horizonHours: json['horizon_hours'] as int,
-      lastTrainingTs: json['last_training_ts'] as int,
+      trainingPoints: _asInt(json['training_points']),
+      intervalMinutes: _asInt(json['interval_minutes']),
+      horizonHours: _asInt(json['horizon_hours']),
+      lastTrainingTs: _asInt(json['last_training_ts']),
     );
   }
+}
+
+/// Defensive numeric parsing: accepts num or numeric strings, defaults to 0
+/// for missing/garbage values instead of crashing on a hard cast.
+int _asInt(Object? value) {
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value) ?? double.tryParse(value)?.toInt() ?? 0;
+  return 0;
+}
+
+double _asDouble(Object? value) {
+  if (value is num) return value.toDouble();
+  if (value is String) return double.tryParse(value) ?? 0;
+  return 0;
 }
