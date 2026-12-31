@@ -1287,6 +1287,63 @@ class _DashboardChartFromFirestoreState
     });
   }
 
+  /// ~4 sparse Y ticks (integer flow values) instead of fl_chart's dense
+  /// auto defaults.
+  double _yTickInterval(double maxY) {
+    final top = maxY < 50 ? 50.0 : maxY;
+    return math.max(1.0, (top / 4).ceilToDouble());
+  }
+
+  Widget _yTickLabel(double value) {
+    return Padding(
+      padding: const EdgeInsets.only(right: 4),
+      child: Text(
+        value.toStringAsFixed(0),
+        style: const TextStyle(fontSize: 10, color: _scvMutedText),
+      ),
+    );
+  }
+
+  /// ~4 sparse X ticks; multiples of an integer interval stay integers so the
+  /// label lookup below is exact.
+  double _xTickInterval(double maxX) {
+    final top = maxX < 1 ? 1.0 : maxX;
+    return math.max(1.0, (top / 4).ceilToDouble());
+  }
+
+  /// Map a bucket index back to its real clock time. The old defaults
+  /// printed the raw index (the "5"), which means nothing to a human.
+  Widget _xTickLabel(
+    double value,
+    List<int> sortedBuckets,
+    String interval,
+  ) {
+    final idx = value.toInt();
+    if (idx < 0 || idx >= sortedBuckets.length) {
+      return const SizedBox.shrink();
+    }
+    final dt = DateTime.fromMillisecondsSinceEpoch(sortedBuckets[idx]);
+    final String text;
+    switch (interval) {
+      case '1h':
+        text = '${dt.hour.toString().padLeft(2, '0')}:00';
+        break;
+      case '1d':
+        text = '${dt.month}/${dt.day}';
+        break;
+      default: // 1s / 1m
+        text =
+            '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Text(
+        text,
+        style: const TextStyle(fontSize: 10, color: _scvMutedText),
+      ),
+    );
+  }
+
   Future<void> _generateSuggestedCurve(List<FlSpot> current) async {
     if (_optimizing) return;
     setState(() => _optimizing = true);
@@ -1403,7 +1460,7 @@ class _DashboardChartFromFirestoreState
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text(
-                '用水歷史紀錄',
+                '用水歷史紀錄（mL/s）',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
               ),
               Row(
@@ -1470,12 +1527,36 @@ class _DashboardChartFromFirestoreState
                   show: true,
                   border: Border.all(color: const Color(0xFFE0E0E0)),
                 ),
-                titlesData: const FlTitlesData(
-                  topTitles: AxisTitles(
+                titlesData: FlTitlesData(
+                  // fl_chart's FlTitlesData defaults show raw auto numbers on
+                  // ALL four sides (reservedSize 30/44, no formatter), which
+                  // is where the junk "172" / "5" labels came from. Only top
+                  // and right were disabled before; define left/bottom too.
+                  topTitles: const AxisTitles(
                     sideTitles: SideTitles(showTitles: false),
                   ),
-                  rightTitles: AxisTitles(
+                  rightTitles: const AxisTitles(
                     sideTitles: SideTitles(showTitles: false),
+                  ),
+                  leftTitles: AxisTitles(
+                    sideTitles: SideTitles(
+                      showTitles: true,
+                      reservedSize: 34,
+                      interval: _yTickInterval(maxY),
+                      getTitlesWidget: (value, _) => _yTickLabel(value),
+                    ),
+                  ),
+                  bottomTitles: AxisTitles(
+                    sideTitles: SideTitles(
+                      showTitles: true,
+                      reservedSize: 22,
+                      interval: _xTickInterval(maxX),
+                      getTitlesWidget: (value, _) => _xTickLabel(
+                        value,
+                        sortedBuckets,
+                        _selectedInterval,
+                      ),
+                    ),
                   ),
                 ),
                 lineBarsData: [
