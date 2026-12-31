@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'dart:typed_data' show ByteData;
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show FontLoader, rootBundle;
 import 'package:flutter_markdown_plus/flutter_markdown_plus.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
@@ -16,6 +18,7 @@ import 'package:scv_water_dashboard/deploy_service.dart';
 import 'package:scv_water_dashboard/firebase_options.dart';
 import 'package:scv_water_dashboard/gemini_service.dart';
 import 'package:scv_water_dashboard/hardware_diagram_page.dart';
+import 'package:scv_water_dashboard/prophet_page.dart';
 import 'package:scv_water_dashboard/prophet_service.dart';
 
 // ✅ 編輯測試成功 - 2026-04-26
@@ -45,6 +48,9 @@ ThemeData _buildScvTheme() {
   return ThemeData(
     useMaterial3: true,
     fontFamily: 'Roboto',
+    // Bundled subset (assets/fonts) so Han glyphs render on first frame
+    // instead of tofu while CanvasKit downloads fallback slices.
+    fontFamilyFallback: const ['Noto Sans TC'],
     brightness: Brightness.light,
     colorScheme: scheme,
     scaffoldBackgroundColor: _scvBg,
@@ -154,8 +160,30 @@ ThemeData _buildScvTheme() {
   );
 }
 
+/// Registers the bundled Noto Sans TC subset (base64 assets, see
+/// pubspec.yaml) before the first frame, so Han characters don't render
+/// as tofu while CanvasKit downloads fallback font slices. Failure is
+/// non-fatal: the engine's on-demand fallback still applies.
+Future<void> _loadBundledCjkFont() async {
+  try {
+    final loader = FontLoader('Noto Sans TC');
+    for (final asset in const [
+      'assets/fonts/NotoSansTC-Regular.otf.b64',
+      'assets/fonts/NotoSansTC-Bold.otf.b64',
+    ]) {
+      final encoded = await rootBundle.loadString(asset);
+      final bytes = base64Decode(encoded.replaceAll(RegExp(r'\s'), ''));
+      loader.addFont(Future.value(ByteData.view(bytes.buffer)));
+    }
+    await loader.load();
+  } catch (_) {
+    // Fall back to the engine's downloaded Noto slices.
+  }
+}
+
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await _loadBundledCjkFont();
   await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   runApp(const ProviderScope(child: WaterDashboardApp()));
 }
@@ -166,7 +194,7 @@ class WaterDashboardApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'SCV Water Dashboard',
+      title: 'SCV 用水儀表板',
       theme: _buildScvTheme(),
       home: const _FirebaseAutoZeroFiller(child: DashboardScreen()),
     );
@@ -377,6 +405,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         autoTriggerSeconds: _autoTriggerSeconds,
       ),
       const _AddActionsTab(),
+      const ProphetForecastPage(),
       _ProfileHubTab(
         subTab: _profileSubTab,
         onTabChanged: (idx) => setState(() => _profileSubTab = idx),
@@ -389,11 +418,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ),
     ];
     final titles = [
-      'DASHBOARD',
-      'Choose Template',
-      'Alert & Optimize',
-      'Add',
-      'Profile',
+      '儀表板',
+      '場域管理',
+      '事後分析',
+      '新增',
+      'Prophet 預報',
+      '個人設定',
     ];
     final showDefaultAppBar = _tabIndex != 0;
 
@@ -411,7 +441,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     children: [
                       IconButton(
                         icon: const Icon(Icons.add_business_outlined),
-                        tooltip: "Add Site",
+                        tooltip: "新增場域",
                         onPressed: () {
                           Navigator.push(
                             context,
@@ -423,7 +453,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                       IconButton(
                         icon: const Icon(Icons.add_circle_outline),
-                        tooltip: "Add Sensor",
+                        tooltip: "新增感測器",
                         onPressed: _openAddDevice,
                       ),
                     ],
@@ -480,9 +510,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 onTap: () => setState(() => _tabIndex = 2),
               ),
               _BottomTabIcon(
-                icon: Icons.person_outline,
+                icon: Icons.trending_up_outlined,
                 active: _tabIndex == 4,
                 onTap: () => setState(() => _tabIndex = 4),
+              ),
+              _BottomTabIcon(
+                icon: Icons.person_outline,
+                active: _tabIndex == 5,
+                onTap: () => setState(() => _tabIndex = 5),
               ),
             ],
           ),
@@ -569,7 +604,7 @@ class _DashboardTopBar extends StatelessWidget {
                 children: [
                   const _LiveNowLabel(),
                   const Text(
-                    'DASHBOARD',
+                    '儀表板',
                     style: TextStyle(
                       fontFamily: 'Inter',
                       fontSize: 27,
@@ -583,7 +618,7 @@ class _DashboardTopBar extends StatelessWidget {
             IconButton(
               icon: const Icon(Icons.help_outline, color: Color(0xFF1E1E1E)),
               onPressed: onHelpTap,
-              tooltip: 'Demo Guide',
+              tooltip: '使用導覽',
             ),
             InkWell(
               borderRadius: BorderRadius.circular(16),
@@ -681,7 +716,7 @@ class DashboardV2Page extends StatelessWidget {
         const SizedBox(height: 300, child: _DashboardChartFromFirestore()),
         const SizedBox(height: 20),
         Text(
-          'Sensor Monitoring - Individual',
+          '感測器監控（個別）',
           style: Theme.of(
             context,
           ).textTheme.titleMedium?.copyWith(fontSize: 16),
@@ -1067,11 +1102,11 @@ class _IndustryPills extends StatefulWidget {
 }
 
 class _IndustryPillsState extends State<_IndustryPills> {
-  String _selected = 'Textile';
+  String _selected = '紡織';
 
   @override
   Widget build(BuildContext context) {
-    final options = const ['Textile', 'Agriculture', 'Manufacture'];
+    final options = const ['紡織', '農業', '製造'];
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
@@ -1128,7 +1163,7 @@ class _IndustryPillsState extends State<_IndustryPills> {
             },
             icon: const Icon(Icons.tune, size: 16),
             label: const Text(
-              'Add Template',
+              '新增範本',
               style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
             ),
           ),
@@ -1368,7 +1403,7 @@ class _DashboardChartFromFirestoreState
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text(
-                'Water Usage History',
+                '用水歷史紀錄',
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
               ),
               Row(
@@ -1518,88 +1553,88 @@ class _TemplateSelectionPageState extends State<TemplateSelectionPage> {
 
   final List<Map<String, dynamic>> _categories = [
     {
-      'title': 'Industrial & Manufacturing',
+      'title': '工業與製造',
       'icon': Icons.factory_outlined,
       'color': Colors.blueGrey,
       'items': [
         {
-          'name': 'Textile Dyeing Plant',
-          'desc': 'High-volume water usage for dyeing and finishing.',
+          'name': '紡織染整廠',
+          'desc': '染整與後整理製程的大量用水監控。',
           'prompt': '自動化染整線、包含冷卻水塔與廢水回收系統、需監控 pH 值與濁度。',
           'icon': Icons.opacity,
         },
         {
-          'name': 'Beverage Bottling Line',
-          'desc': 'Precision monitoring for CIP and ingredient water.',
+          'name': '飲料裝瓶產線',
+          'desc': '精確監控 CIP 清洗與配方用水。',
           'prompt': '食品級生產線、包含 CIP (原地清洗) 系統、需嚴格監控沖洗水量與廢水比。',
           'icon': Icons.local_drink,
         },
         {
-          'name': 'Semiconductor Fab',
-          'desc': 'Ultra-pure water (UPW) system monitoring.',
+          'name': '半導體晶圓廠',
+          'desc': '超純水（UPW）系統監控。',
           'prompt': '高科技廠房、超純水系統、包含多階過濾與回收、需監控漏水敏感度極高。',
           'icon': Icons.memory,
         },
       ],
     },
     {
-      'title': 'Commercial & Infrastructure',
+      'title': '商業與基礎設施',
       'icon': Icons.business_outlined,
       'color': Colors.orange,
       'items': [
         {
-          'name': 'Data Center Cooling',
-          'desc': 'WUE (Water Usage Effectiveness) tracking.',
+          'name': '資料中心冷卻',
+          'desc': '追蹤 WUE（用水效率）。',
           'prompt': '資料中心機房、主要為冷卻主機用水、需計算 PUE/WUE、監控蒸發與排放比。',
           'icon': Icons.dns,
         },
         {
-          'name': 'Hospital Medical Center',
-          'desc': 'Critical water supply for sterilization and HVAC.',
+          'name': '醫院醫療中心',
+          'desc': '消毒滅菌與空調系統的關鍵供水監控。',
           'prompt': '大型醫療機構、包含手術室消毒與中央空調用水、需 24/7 穩定供水監測。',
           'icon': Icons.local_hospital,
         },
         {
-          'name': 'Shopping Mall Complex',
-          'desc': 'High-traffic restroom and AHU monitoring.',
+          'name': '大型購物商場',
+          'desc': '高使用量洗手間與空調箱（AHU）監控。',
           'prompt': '大型商場、主要用水為公廁與空調箱、尖峰時段流量波動大、需監控漏損。',
           'icon': Icons.storefront,
         },
       ],
     },
     {
-      'title': 'Smart Agriculture',
+      'title': '智慧農業',
       'icon': Icons.agriculture_outlined,
       'color': Colors.green,
       'items': [
         {
-          'name': 'Hydroponic Vertical Farm',
-          'desc': 'Recirculating nutrient solution monitoring.',
+          'name': '水耕垂直農場',
+          'desc': '養液循環系統監控。',
           'prompt': '室內垂直農場、水耕養液循環系統、需精確監控蒸散量與自動補水頻率。',
           'icon': Icons.wb_sunny,
         },
         {
-          'name': 'Vineyard Drip Irrigation',
-          'desc': 'Evapotranspiration-based smart irrigation.',
+          'name': '葡萄園滴灌',
+          'desc': '依蒸發散量進行智慧灌溉。',
           'prompt': '戶外葡萄園、滴灌系統、結合氣象數據、監控分區供水壓力與土壤濕度回饋。',
           'icon': Icons.grass,
         },
       ],
     },
     {
-      'title': 'Residential & Hospitality',
+      'title': '住宅與旅宿',
       'icon': Icons.home_work_outlined,
       'color': Colors.blue,
       'items': [
         {
-          'name': 'Luxury Smart Villa',
-          'desc': 'Multi-zone indoor and outdoor management.',
+          'name': '豪華智慧別墅',
+          'desc': '室內外多區域用水管理。',
           'prompt': '私人別墅、包含景觀泳池、智慧草坪灌溉與室內生活用水、需分區統計。',
           'icon': Icons.villa,
         },
         {
-          'name': 'Eco-Friendly Resort',
-          'desc': 'Greywater harvesting and reuse system.',
+          'name': '環保渡假村',
+          'desc': '雨水回收與中水再利用系統。',
           'prompt': '綠色渡假村、包含雨水回收系統與中水處理、需監控回收水使用比例。',
           'icon': Icons.holiday_village,
         },
@@ -1610,13 +1645,13 @@ class _TemplateSelectionPageState extends State<TemplateSelectionPage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Choose a Template')),
+      appBar: AppBar(title: const Text('選擇範本')),
       body: Column(
         children: [
           Padding(
             padding: const EdgeInsets.all(16),
             child: AppSearchBar(
-              hintText: 'Search templates...',
+              hintText: '搜尋範本…',
               onChanged: (v) => setState(() => _keyword = v),
             ),
           ),
@@ -1820,7 +1855,7 @@ class _OptimizePageState extends State<OptimizePage> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Learn to Optimize')),
+      appBar: AppBar(title: const Text('學習如何優化')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -1912,7 +1947,7 @@ class SensorManagementPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Sensor Lists')),
+      appBar: AppBar(title: const Text('感測器清單')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
@@ -1960,17 +1995,17 @@ class _SensorListsFromFirestore extends StatelessWidget {
         for (final d in docs) {
           final data = d.data() as Map<String, dynamic>;
           final room = data['place']?.toString().trim();
-          final key = (room == null || room.isEmpty) ? 'Unassigned' : room;
+          final key = (room == null || room.isEmpty) ? '未指派位置' : room;
           byRoom.putIfAbsent(key, () => []).add(data);
         }
         if (byRoom.isEmpty) {
-          return const Text('No sensor data');
+          return const Text('目前沒有感測器資料');
         }
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             const Text(
-              'Sensor Lists',
+              '感測器清單',
               style: TextStyle(fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 8),
@@ -1986,7 +2021,7 @@ class _SensorListsFromFirestore extends StatelessWidget {
                     subtitle: Text(
                       (sensor['purpose']?.toString().isNotEmpty ?? false)
                           ? sensor['purpose'].toString()
-                          : 'No tags',
+                          : '無標籤',
                     ),
                   );
                 }).toList(),
@@ -2012,7 +2047,7 @@ class _AddActionsTab extends StatelessWidget {
             children: [
               ListTile(
                 leading: const Icon(Icons.add_business_outlined),
-                title: const Text('Add Site'),
+                title: const Text('新增場域'),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -2022,7 +2057,7 @@ class _AddActionsTab extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.sensors_outlined),
-                title: const Text('Add Sensor'),
+                title: const Text('新增感測器'),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -2032,7 +2067,7 @@ class _AddActionsTab extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.library_books_outlined),
-                title: const Text('Choose Template'),
+                title: const Text('選擇範本'),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -2044,7 +2079,7 @@ class _AddActionsTab extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.psychology_outlined),
-                title: const Text('Learn to Optimize'),
+                title: const Text('學習如何優化'),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -2054,7 +2089,7 @@ class _AddActionsTab extends StatelessWidget {
               ),
               ListTile(
                 leading: const Icon(Icons.list_alt_outlined),
-                title: const Text('Sensor Lists'),
+                title: const Text('感測器清單'),
                 onTap: () {
                   Navigator.push(
                     context,
@@ -2111,17 +2146,17 @@ class _ProfileHubTab extends StatelessWidget {
             padding: const EdgeInsets.symmetric(horizontal: 16),
             children: [
               _ProfilePill(
-                label: 'Connectivity',
+                label: '連線設定',
                 active: subTab == 0,
                 onTap: () => onTabChanged(0),
               ),
               _ProfilePill(
-                label: 'Auto',
+                label: '自動觸發',
                 active: subTab == 1,
                 onTap: () => onTabChanged(1),
               ),
               _ProfilePill(
-                label: 'Manual',
+                label: '手動輸入',
                 active: subTab == 2,
                 onTap: () => onTabChanged(2),
               ),
@@ -2183,7 +2218,7 @@ class _DevicesDashboardTabState extends State<DevicesDashboardTab> {
       builder: (context) => AlertDialog(
         title: const Text('刪除裝置'),
         content: Text(
-          '確定刪除裝置 $deviceId？\n將一併刪除其 readings 歷史資料，無法復原。',
+          '確定刪除裝置 $deviceId？\n將一併刪除其歷史讀值資料，無法復原。',
         ),
         actions: [
           TextButton(
@@ -2735,7 +2770,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
               const SizedBox(width: 12),
               if (widget.autoTriggerEnabled)
                 Text(
-                  'Auto 每 ${widget.autoTriggerSeconds}s',
+                  '自動觸發：每 ${widget.autoTriggerSeconds} 秒',
                   style: TextStyle(
                     color: Theme.of(context).colorScheme.primary,
                     fontWeight: FontWeight.w600,
@@ -2756,7 +2791,7 @@ class _PostAnalysisTabState extends State<PostAnalysisTab> {
                       label: const Text('分享'),
                       onPressed: () {
                         SharePlus.instance.share(
-                          ShareParams(text: _result, subject: 'SCV 場域AI 分析結果'),
+                          ShareParams(text: _result, subject: 'SCV 場域 AI 分析結果'),
                         );
                       },
                     ),
@@ -2808,8 +2843,8 @@ class AutoTriggerSettingsTab extends StatelessWidget {
       padding: const EdgeInsets.all(16),
       children: [
         SwitchListTile(
-          title: const Text('啟用 Auto Trigger'),
-          subtitle: const Text('自動觸發 Post-analysis GPT'),
+          title: const Text('啟用自動觸發'),
+          subtitle: const Text('自動觸發事後分析（GPT）'),
           value: enabled,
           onChanged: onEnabledChanged,
         ),
@@ -2820,11 +2855,11 @@ class AutoTriggerSettingsTab extends StatelessWidget {
           min: 5,
           max: 120,
           divisions: 23,
-          label: '$seconds s',
+          label: '$seconds 秒',
           onChanged: enabled ? (v) => onSecondsChanged(v.round()) : null,
         ),
         const SizedBox(height: 16),
-        const Text('說明：啟用後，場域 Post-AI 分頁會依設定秒數自動讀取最近資料並送給 GPT。'),
+        const Text('說明：啟用後，場域事後分析分頁會依設定秒數自動讀取最近資料並送給 GPT。'),
       ],
     );
   }
@@ -3302,20 +3337,20 @@ class ConnectivityTab extends StatelessWidget {
             final endpoint = cp['endpoint']?.toString() ?? '';
             final topic = cp['topic']?.toString() ?? '';
             final meta = <String>[
-              if (endpoint.isNotEmpty) 'endpoint: $endpoint',
-              if (topic.isNotEmpty) 'topic: $topic',
+              if (endpoint.isNotEmpty) '端點：$endpoint',
+              if (topic.isNotEmpty) '主題：$topic',
             ].join(' | ');
             return Card(
               child: ListTile(
                 leading: const Icon(Icons.cable),
                 title: Text('$place ($id)'),
                 subtitle: Text(
-                  'protocol: $protocol | status: $status${meta.isNotEmpty ? '\n$meta' : ''}',
+                  '通訊協定：$protocol｜狀態：$status${meta.isNotEmpty ? '\n$meta' : ''}',
                 ),
                 isThreeLine: meta.isNotEmpty,
                 trailing: IconButton(
                   icon: const Icon(Icons.check_circle_outline),
-                  tooltip: '標記為 online',
+                  tooltip: '標記為上線',
                   onPressed: () async {
                     await FirebaseFirestore.instance
                         .collection('sensors')
@@ -4445,7 +4480,7 @@ class SiteDeviceMiniCard extends StatelessWidget {
                 : null;
             final latestText = latest is num
                 ? latest.toStringAsFixed(1)
-                : 'N/A';
+                : '無資料';
             final maxY = spots.isEmpty
                 ? 10.0
                 : spots.map((s) => s.y).fold<double>(0, math.max) * 1.2;
@@ -4543,33 +4578,33 @@ class _DemoGuideDialogState extends State<_DemoGuideDialog> {
   int _step = 0;
   final List<Map<String, String>> _steps = [
     {
-      'title': 'Welcome to SCV Water!',
+      'title': '歡迎使用 SCV 用水儀表板！',
       'content':
-          'This app helps you monitor water usage and optimize efficiency in real-time.',
+          '本 App 可即時監控用水量，協助提升用水效率。',
       'image': '🌊',
     },
     {
-      'title': 'Real-time Dashboard',
+      'title': '即時儀表板',
       'content':
-          'View live data from all your sensors. Colors turn red when usage exceeds thresholds.',
+          '查看所有感測器的即時資料；用量超過門檻時，顏色會轉為紅色警示。',
       'image': '📊',
     },
     {
-      'title': 'Smart Optimization',
+      'title': '智慧優化',
       'content':
-          'Use the AI-powered optimization tab to get suggestions on saving water and costs.',
+          '使用 AI 優化分頁，取得節水與降低成本的建議。',
       'image': '💡',
     },
     {
-      'title': 'Device Management',
+      'title': '裝置管理',
       'content':
-          'Easily add new sensors or sites to your network from the management tabs.',
+          '在管理分頁中，輕鬆將新的感測器或場域加入您的網路。',
       'image': '🔧',
     },
     {
-      'title': 'Stay Notified',
+      'title': '即時通知',
       'content':
-          'Receive alerts when abnormal water flow is detected so you can act quickly.',
+          '偵測到異常水流時會發出警示，讓您能迅速處理。',
       'image': '🔔',
     },
   ];
@@ -4612,7 +4647,7 @@ class _DemoGuideDialogState extends State<_DemoGuideDialog> {
                 if (_step > 0)
                   TextButton(
                     onPressed: () => setState(() => _step--),
-                    child: const Text('Back'),
+                    child: const Text('上一步'),
                   )
                 else
                   const SizedBox(width: 60),
@@ -4640,7 +4675,7 @@ class _DemoGuideDialogState extends State<_DemoGuideDialog> {
                       Navigator.pop(context);
                     }
                   },
-                  child: Text(_step == _steps.length - 1 ? 'Finish' : 'Next'),
+                  child: Text(_step == _steps.length - 1 ? '完成' : '下一步'),
                 ),
               ],
             ),
