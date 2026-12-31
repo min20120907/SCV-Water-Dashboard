@@ -186,15 +186,18 @@ class _AddDevicePageState extends State<AddDevicePage> {
           : schemaMap;
 
       if (!mounted) return;
-      setState(() {
-        _applySchema(nextSchema);
-      });
       if (useFallback) {
+        setState(() {
+          _applySchema(nextSchema);
+        });
         _showMessage('AI 配額受限，已自動套用模擬器本地範本。');
         return;
       }
       // Require explicit confirmation for schemas that look invented or
       // incomplete; cancelling discards the parse instead of saving it.
+      // Nothing touches the form (including the auto device ID) until the
+      // user confirms — previously _applySchema ran BEFORE this dialog, so
+      // "取消套用" still left the invented ID in the field.
       final warnings = _schemaWarnings(nextSchema);
       if (warnings.isNotEmpty) {
         final confirmed = await showDialog<bool>(
@@ -219,13 +222,13 @@ class _AddDevicePageState extends State<AddDevicePage> {
         );
         if (!mounted) return;
         if (confirmed != true) {
-          setState(() {
-            _parsedSchema = null;
-            _schemaJson = null;
-          });
           _showMessage('已取消套用解析結果，請修正型號或說明後重新解析');
+          return;
         }
       }
+      setState(() {
+        _applySchema(nextSchema);
+      });
     } on TimeoutException {
       _showMessage('解析逾時（90 秒），請確認 AI 服務後重試');
     } catch (e) {
