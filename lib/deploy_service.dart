@@ -36,8 +36,8 @@ class DeployService {
   void _requireApiKey() {
     if (_apiKey.isEmpty) {
       throw StateError(
-        'SCV_DEPLOY_API_KEY is not set. Rebuild with '
-        '--dart-define=SCV_DEPLOY_API_KEY=<key> to use deploy features.',
+        '尚未設定 SCV_DEPLOY_API_KEY。請以 '
+        '--dart-define=SCV_DEPLOY_API_KEY=<key> 重新建置，才能使用部署功能。',
       );
     }
   }
@@ -50,7 +50,7 @@ class DeployService {
   static Map<String, dynamic> _decodeMap(String body, String what) {
     final decoded = jsonDecode(body);
     if (decoded is! Map) {
-      throw FormatException('$what response is not a JSON object');
+      throw FormatException('$what 回應不是 JSON 物件');
     }
     return decoded.cast<String, dynamic>();
   }
@@ -86,10 +86,10 @@ class DeployService {
     ).timeout(const Duration(minutes: 5));
 
     if (response.statusCode != 200) {
-      throw Exception('Deploy failed: ${response.statusCode} ${response.body}');
+      throw Exception('部署失敗：${response.statusCode} ${response.body}');
     }
 
-    return DeployResult.fromJson(_decodeMap(response.body, 'Deploy'));
+    return DeployResult.fromJson(_decodeMap(response.body, '部署'));
   }
 
   /// Undeploy / unbind a sensor driver from a Raspberry Pi via SSH.
@@ -114,7 +114,7 @@ class DeployService {
     ).timeout(const Duration(seconds: 60));
     if (response.statusCode != 200) return false;
     try {
-      return _decodeMap(response.body, 'Undeploy')['success'] == true;
+      return _decodeMap(response.body, '取消部署')['success'] == true;
     } catch (_) {
       return false;
     }
@@ -127,9 +127,9 @@ class DeployService {
         .get(Uri.parse('$baseUrl/scan'), headers: _headers(json: false))
         .timeout(const Duration(seconds: 30));
     if (response.statusCode != 200) {
-      throw Exception('Scan failed: ${response.statusCode}');
+      throw Exception('掃描失敗：${response.statusCode}');
     }
-    final devices = _decodeMap(response.body, 'Scan')['devices'];
+    final devices = _decodeMap(response.body, '掃描')['devices'];
     if (devices is! List) return const [];
     return devices
         .whereType<Map>()
@@ -184,7 +184,7 @@ class DeployService {
       throw Exception('硬體安裝圖生成失敗：$detail');
     }
 
-    return HardwareDiagram.fromJson(_decodeMap(response.body, 'Hardware diagram'));
+    return HardwareDiagram.fromJson(_decodeMap(response.body, '硬體安裝圖'));
   }
 
   /// RESEARCH phase: datasheet web research -> LLM driver codegen -> on-Pi
@@ -209,9 +209,9 @@ class DeployService {
         )
         .timeout(const Duration(minutes: 10));
     if (response.statusCode != 200) {
-      throw Exception('Research failed: ${response.statusCode} ${response.body}');
+      throw Exception('研究失敗：${response.statusCode} ${response.body}');
     }
-    return ResearchResult.fromJson(_decodeMap(response.body, 'Research'));
+    return ResearchResult.fromJson(_decodeMap(response.body, '研究'));
   }
 
   /// Inspect currently running sensors, USB devices, I2C, and GPIO status on Pi.
@@ -234,7 +234,7 @@ class DeployService {
         )
         .timeout(const Duration(seconds: 20));
     if (response.statusCode != 200) {
-      throw Exception('Hardware inspection failed: ${response.statusCode} ${response.body}');
+      throw Exception('硬體檢測失敗：${response.statusCode} ${response.body}');
     }
     final raw = jsonDecode(response.body);
     return HardwareInspectResult.fromJson(

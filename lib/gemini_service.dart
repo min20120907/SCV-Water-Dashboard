@@ -68,7 +68,7 @@ class GeminiService {
     ).timeout(const Duration(seconds: 90));
 
     if (response.statusCode != 200) {
-      throw Exception('LLM $_endpoint error: ${response.statusCode} ${response.body}');
+      throw Exception('AI 服務錯誤（$_endpoint）：${response.statusCode} ${response.body}');
     }
 
     final decoded = jsonDecode(utf8.decode(response.bodyBytes));
@@ -175,7 +175,7 @@ Output MUST be a valid JSON object only with this structure:
   "fields": [
     {
       "key": "internal_variable_name",
-      "label": "Human Readable Label",
+      "label": "繁體中文顯示名稱（例如：廚房流量）",
       "unit": "Unit (e.g. mL/s, mg/L)",
       "data_type": "double or int",
       "min_threshold": null,
@@ -195,7 +195,7 @@ Return ONLY valid JSON. No conversational text.
       // 失敗時回傳可區分的 {"error": ...}，不要回傳 "{}" 讓呼叫端
       // 把空物件當成正常 schema 套用。呼叫端應檢查 'error' 鍵。
       if (text.isEmpty) {
-        return jsonEncode({'error': 'AI returned an empty schema'});
+        return jsonEncode({'error': 'AI 未回傳感測器欄位結構'});
       }
       return text;
     } catch (e) {
